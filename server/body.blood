@@ -1,0 +1,356 @@
+namespace teos.wire
+
+// Body of a request from bytes: HT-10 output, HT-15 in the order of the bytes, chunked_body,
+// body.framing_bytes and body.announced_bytes, HT-12. Pure.
+// bd_ helpers use the byte classes of head.blood.
+
+/// Limits of HT-15: propfind_body_bytes and request_head_bytes.
+@derive(Copy)
+pub struct BodyLimits {
+    body_bytes: u64
+    framing_bytes: u64
+}
+
+@derive(Copy, Eq)
+pub enum BodyState {
+    /// The body has not ended.
+    More
+    /// The body has ended and its framing is valid.
+    Done
+    /// HT-15 refused a needed body with status; connection close.
+    Refused
+    /// A body that is not needed can never match chunked_body: no answer changes, the connection closes.
+    Broken
+}
+
+/// Where the chunked grammar stands.
+@derive(Copy, Eq)
+pub enum ChunkAt {
+    SizeStart
+    Size
+    BeforeSemi
+    AfterSemi
+    Name
+    AfterName
+    AfterEq
+    Token
+    Quoted
+    QuotedPair
+    AfterQuoted
+    SizeLf
+    Data
+    DataCr
+    DataLf
+    TrailerStart
+    TrailerName
+    TrailerValue
+    TrailerLf
+    FinalLf
+}
+
+pub struct BodyReader {
+    from: BodyFrom
+    needed: bool
+    limits: BodyLimits
+    state: BodyState
+    /// 400 or 413 when state is Refused.
+    status: u64
+    /// Bytes left of the Content-Length body or of the chunk data.
+    left: u64
+    /// Sum of the chunk sizes that have ended; chunk is the size being read.
+    ended: u64
+    chunk: u64
+    at: ChunkAt
+    /// body.framing_bytes, saturated.
+    framing: u64
+    /// The body without framing; collected only when needed.
+    data: Vec<u8>
+}
+
+/// needed: the method is PROPFIND and no check has refused; a body of 0 bytes is Done at once.
+/// A needed body whose announced length is too large is Refused at once.
+pub fn BodyReader.new(from: BodyFrom, length: u64, needed: bool, limits: BodyLimits) -> BodyReader {
+    let r: BodyReader = BodyReader {
+        from,
+        needed,
+        limits,
+        state: .More,
+        status: 0,
+        left: 0,
+        ended: 0,
+        chunk: 0,
+        at: .SizeStart,
+        framing: 0,
+        data: [],
+    }
+    if from == .NoBody || (from == .ContentLength && length == 0) {
+        r.state = .Done
+    } else if from == .ContentLength {
+        r.left = length
+        if needed && length > limits.body_bytes {
+            r.state = .Refused
+            r.status = 413
+        }
+    }
+    r
+}
+
+/// body.announced_bytes for a chunked body, saturated.
+pub fn BodyReader.announced(r: BodyReader) -> u64 {
+    bd_add(r.ended, r.chunk)
+}
+
+/// Takes new bytes and answers how many of them belong to this body (or were judged, on a refusal).
+/// While the state is More every byte is used; bytes after the end are not touched.
+pub fn BodyReader.feed(mut r: BodyReader, input: [u8]) -> u64 {
+    let i: u64 = 0
+    let n: u64 = input.len()
+    while i < n && r.state == .More {
+        if r.from == .ContentLength || r.at == .Data {
+            let take: u64 = n - i
+            if r.left < take {
+                take = r.left
+            }
+            if r.needed {
+                for k in i..(i + take) {
+                    r.data.push(input[k])
+                }
+            }
+            i += take
+            r.left -= take
+            if r.left == 0 {
+                if r.from == .ContentLength {
+                    r.state = .Done
+                } else {
+                    r.at = .DataCr
+                }
+            }
+        } else {
+            let c: u8 = input[i]
+            i += 1
+            if !bd_step(mut r, c) {
+                if r.needed {
+                    r.state = .Refused
+                    r.status = 400
+                } else {
+                    r.state = .Broken
+                }
+            } else if r.needed {
+                // the rows of HT-15, after each byte
+                if r.announced() > r.limits.body_bytes {
+                    r.state = .Refused
+                    r.status = 413
+                } else if r.framing > r.limits.framing_bytes {
+                    r.state = .Refused
+                    r.status = 400
+                }
+            }
+        }
+    }
+    i
+}
+
+priv fn bd_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn bd_hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10
+    } else {
+        (c - 'A').to_u64() + 10
+    }
+}
+
+priv fn bd_digit_of_size(mut r: BodyReader, c: u8) {
+    // every earlier digit was zero: one more of the zeros could be left out
+    if r.at == .Size && r.chunk == 0 {
+        r.framing = bd_add(r.framing, 1)
+    }
+    let v: u64 = bd_hex_value(c)
+    if r.chunk > (std.u64.MAX - v) / 16 {
+        r.chunk = std.u64.MAX
+    } else {
+        r.chunk = r.chunk * 16 + v
+    }
+    r.at = .Size
+}
+
+/// The byte ends or extends the size line after the size; false when it cannot.
+priv fn bd_extension(mut r: BodyReader, c: u8) -> bool {
+    let ows: bool = hd_ows(c)
+    match r.at {
+        .Size | .BeforeSemi | .AfterQuoted => {
+            if ows {
+                r.at = .BeforeSemi
+            } else if c == ';' {
+                r.at = .AfterSemi
+            } else if c == '\r' && r.at != .BeforeSemi {
+                r.at = .SizeLf
+            } else {
+                return false
+            }
+        }
+        .AfterSemi => {
+            if hd_tchar(c) {
+                r.at = .Name
+            } else if !ows {
+                return false
+            }
+        }
+        .Name | .AfterName => {
+            if hd_tchar(c) && r.at == .Name {
+                r.at = .Name
+            } else if ows {
+                r.at = .AfterName
+            } else if c == '=' {
+                r.at = .AfterEq
+            } else if c == ';' {
+                r.at = .AfterSemi
+            } else if c == '\r' && r.at == .Name {
+                r.at = .SizeLf
+            } else {
+                return false
+            }
+        }
+        .AfterEq => {
+            if hd_tchar(c) {
+                r.at = .Token
+            } else if c == '"' {
+                r.at = .Quoted
+            } else if !ows {
+                return false
+            }
+        }
+        .Token => {
+            if ows {
+                r.at = .BeforeSemi
+            } else if c == ';' {
+                r.at = .AfterSemi
+            } else if c == '\r' {
+                r.at = .SizeLf
+            } else if !hd_tchar(c) {
+                return false
+            }
+        }
+        .Quoted => {
+            if c == '"' {
+                r.at = .AfterQuoted
+            } else if c == '\\' {
+                r.at = .QuotedPair
+            } else if !hd_field_byte(c) {
+                return false
+            }
+        }
+        .QuotedPair => {
+            if !hd_field_byte(c) {
+                return false
+            }
+            r.at = .Quoted
+        }
+        _ => {
+            return false
+        }
+    }
+    // the CR of the line's end is no framing byte; every other byte here is
+    if r.at != .SizeLf {
+        r.framing = bd_add(r.framing, 1)
+    }
+    true
+}
+
+/// One byte of the framing; false when no bytes that follow could make the body match.
+priv fn bd_step(mut r: BodyReader, c: u8) -> bool {
+    match r.at {
+        .SizeStart => {
+            if !hd_hex(c) {
+                return false
+            }
+            bd_digit_of_size(mut r, c)
+        }
+        .Size => {
+            if hd_hex(c) {
+                bd_digit_of_size(mut r, c)
+            } else {
+                return bd_extension(mut r, c)
+            }
+        }
+        .SizeLf => {
+            if c != '\n' {
+                return false
+            }
+            if r.chunk == 0 {
+                r.at = .TrailerStart
+            } else {
+                r.left = r.chunk
+                r.ended = bd_add(r.ended, r.chunk)
+                r.chunk = 0
+                r.at = .Data
+            }
+        }
+        .Data => {
+            return false
+        }
+        .DataCr => {
+            if c != '\r' {
+                return false
+            }
+            r.at = .DataLf
+        }
+        .DataLf => {
+            if c != '\n' {
+                return false
+            }
+            r.at = .SizeStart
+        }
+        .TrailerStart => {
+            if c == '\r' {
+                r.at = .FinalLf
+            } else if hd_tchar(c) {
+                r.at = .TrailerName
+                r.framing = bd_add(r.framing, 1)
+            } else {
+                return false
+            }
+        }
+        .TrailerName => {
+            if c == ':' {
+                r.at = .TrailerValue
+            } else if !hd_tchar(c) {
+                return false
+            }
+            r.framing = bd_add(r.framing, 1)
+        }
+        .TrailerValue => {
+            if c == '\r' {
+                r.at = .TrailerLf
+            } else if !hd_field_byte(c) {
+                return false
+            }
+            r.framing = bd_add(r.framing, 1)
+        }
+        .TrailerLf => {
+            if c != '\n' {
+                return false
+            }
+            r.at = .TrailerStart
+            r.framing = bd_add(r.framing, 1)
+        }
+        .FinalLf => {
+            if c != '\n' {
+                return false
+            }
+            r.state = .Done
+        }
+        _ => {
+            return bd_extension(mut r, c)
+        }
+    }
+    true
+}

@@ -1,0 +1,223 @@
+/// The XML documents of the server: the 207 of PF-8, PF-12, PF-13 and the depth_refused of PF-3.
+/// Use: `listing_plan` once per request, `listing_begin`, `listing_entry` for each resource in the
+/// order of PF-2 and PF-15, `listing_end`. One entry costs time linear in what it writes.
+namespace teos.listing
+
+@derive(Copy, Eq)
+pub enum ResourceKind {
+    File
+    Directory
+}
+
+/// What a listing says of one resource, as finished texts (PF-14: the same as HEAD says).
+/// `name` is not written for the root; `size`, `content_type` and `etag` only for a file.
+/// Served names are valid UTF-8 and have no character XML refuses (PA-4).
+pub struct ListingEntry {
+    href: str
+    kind: ResourceKind
+    is_root: bool
+    name: str
+    size: u64
+    last_modified: str
+    content_type: str
+    etag: str
+}
+
+/// What is the same for every resource of one request.
+pub struct ListingPlan {
+    asks: teos.propfind.Asks
+    /// Bit k: the request names the property k of `listing_property`.
+    asked: u64
+    /// Namespace declarations of the root element.
+    declarations: str
+    /// The empty elements of the asked names that no resource has.
+    unknown: str
+}
+
+const LISTING_PROPERTIES: u64 = 6
+
+priv fn listing_property(k: u64) -> str {
+    match k {
+        0 => "displayname"
+        1 => "resourcetype"
+        2 => "getlastmodified"
+        3 => "getcontentlength"
+        4 => "getcontenttype"
+        _ => "getetag"
+    }
+}
+
+/// property.exists of PF-13.
+priv fn listing_has(e: ListingEntry, k: u64) -> bool {
+    if k == 0 {
+        !e.is_root
+    } else if k < 3 {
+        true
+    } else {
+        e.kind == .File
+    }
+}
+
+pub fn listing_plan(q: teos.propfind.Propfind) -> ListingPlan {
+    let asked: u64 = 0
+    let declarations = ""
+    let unknown = ""
+    // Namespace index to the number of its prefix: a namespace is declared once, however many names use it.
+    let prefixes: Map<u64, u64> = Map.new()
+    for i in 0..q.props.len() {
+        let ns = q.props[i].ns
+        let local = q.props[i].local.clone()
+        let uri = q.uris[ns].clone()
+        if uri == "DAV:" {
+            let known = false
+            for k in 0..LISTING_PROPERTIES {
+                if local == listing_property(k) {
+                    asked |= 1 << k
+                    known = true
+                }
+            }
+            if !known {
+                unknown.push("<D:$local/>")
+            }
+        } else if uri.is_empty() {
+            unknown.push("<$local/>")
+        } else if uri == teos.xml.XML_NS {
+            unknown.push("<xml:$local/>")
+        } else {
+            let p: u64 = 0
+            if prefixes.lookup(ns) is .Some(found) {
+                p = found
+            } else {
+                p = prefixes.len()
+                prefixes.insert(ns, p)
+                declarations.push(" xmlns:n$p=\"")
+                declarations.push(listing_attribute(uri))
+                declarations.push("\"")
+            }
+            unknown.push("<n$p:$local/>")
+        }
+    }
+    ListingPlan { asks: q.asks, asked, declarations, unknown }
+}
+
+/// A namespace name as an attribute value that reads back the same.
+priv fn listing_attribute(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+    .replace("\t", "&#9;").replace("\n", "&#10;").replace("\r", "&#13;")
+}
+
+/// Character data that reads back byte for byte.
+priv fn listing_text(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '\r' {
+            out.push_str("&#13;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+pub fn listing_begin(plan: ListingPlan, mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\"")
+    out.push_str(plan.declarations)
+    out.push_str(">")
+}
+
+pub fn listing_end(mut out: std.bytes.Bytes) {
+    out.push_str("</D:multistatus>\n")
+}
+
+priv fn listing_value(mut out: std.bytes.Bytes, e: ListingEntry, k: u64) {
+    let local = listing_property(k)
+    if k == 1 && e.kind == .File {
+        out.push_str("<D:resourcetype/>")
+        return
+    }
+    out.push_str("<D:")
+    out.push_str(local)
+    out.push_str(">")
+    if k == 0 {
+        listing_text(mut out, e.name)
+    } else if k == 1 {
+        out.push_str("<D:collection/>")
+    } else if k == 2 {
+        listing_text(mut out, e.last_modified)
+    } else if k == 3 {
+        out.push_u64(e.size)
+    } else if k == 4 {
+        listing_text(mut out, e.content_type)
+    } else {
+        listing_text(mut out, e.etag)
+    }
+    out.push_str("</D:")
+    out.push_str(local)
+    out.push_str(">")
+}
+
+/// One response element.
+pub fn listing_entry(plan: ListingPlan, e: ListingEntry, mut out: std.bytes.Bytes) {
+    out.push_str("<D:response><D:href>")
+    listing_text(mut out, e.href)
+    out.push_str("</D:href>")
+
+    // PF-8: which of the six go to 200, which to 404.
+    let found: u64 = 0
+    let missing: u64 = 0
+    for k in 0..LISTING_PROPERTIES {
+        let asked = (plan.asked & (1 << k)) != 0
+        if listing_has(e, k) {
+            if plan.asks != .Prop || asked {
+                found |= 1 << k
+            }
+        } else if asked && plan.asks != .Propname {
+            missing |= 1 << k
+        }
+    }
+    let unknown = plan.asks != .Propname && !plan.unknown.is_empty()
+    let not_found = missing != 0 || unknown
+
+    if found != 0 || !not_found {
+        out.push_str("<D:propstat><D:prop>")
+        for k in 0..LISTING_PROPERTIES {
+            if (found & (1 << k)) != 0 {
+                if plan.asks == .Propname {
+                    out.push_str("<D:")
+                    out.push_str(listing_property(k))
+                    out.push_str("/>")
+                } else {
+                    listing_value(mut out, e, k)
+                }
+            }
+        }
+        out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+    }
+    if not_found {
+        out.push_str("<D:propstat><D:prop>")
+        for k in 0..LISTING_PROPERTIES {
+            if (missing & (1 << k)) != 0 {
+                out.push_str("<D:")
+                out.push_str(listing_property(k))
+                out.push_str("/>")
+            }
+        }
+        if unknown {
+            out.push_str(plan.unknown)
+        }
+        out.push_str("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")
+    }
+    out.push_str("</D:response>")
+}
+
+/// The body of the 403 of PF-2 (PF-3).
+pub fn depth_refused_document() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>\n")
+    std.bytes.Bytes.into_vec(move out)
+}

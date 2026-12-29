@@ -1,0 +1,19 @@
+// GE-5: Content-Type by the extension of the name, without regard to letter case.
+namespace teos.mime
+
+/// The extension is what follows the last dot; `.mkv` has one, `mkv` and `a.mkv.` have no known one.
+pub fn content_type(name: [u8]) -> str {
+    let n = name.len()
+    let i = n
+    while i > 0 && name[i - 1] != '.' { i -= 1 }
+    if i == 0 { return teos.values.MIME_FALLBACK.clone() }
+    let ext: Vec<u8> = []
+    for k in i..n {
+        let c = name[k]
+        ext.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    let text = std.text.from_utf8(ext) catch {
+        std.Malformed {} => return teos.values.MIME_FALLBACK.clone()
+    }
+    teos.values.mime_by_extension(text).clone()
+}

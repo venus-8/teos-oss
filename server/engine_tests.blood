@@ -1,0 +1,617 @@
+namespace teos
+
+test "LG-1 only mapped IPv6 peers become IPv4" {
+    let sa: Vec<u8> = Vec.filled(28, 0u8)
+    sa[0] = 10
+    sa[2] = 1
+    sa[3] = 2
+    sa[20] = 192
+    sa[22] = 2
+    sa[23] = 1
+    let (six, port) = peer_of(sa)
+    assert six == "::c000:201"
+    assert port == 258
+    sa[18] = 255
+    sa[19] = 255
+    let (four, _) = peer_of(sa)
+    assert four == "192.0.2.1"
+}
+
+test "log time and text" {
+    assert(json_text("TEOS_Я�") == "\"TEOS_Я�\"")
+    assert(utc_ms(0) == "1970-01-01T00:00:00.000Z")
+    assert(utc_ms(951827696007) == "2000-02-29T12:34:56.007Z")
+    assert(json_text("a\"\\\n") == "\"a\\\"\\\\\\u000a\"")
+}
+
+test "PF-12 an oversized declaration must not repeat the document prefix" {
+    let q = teos.propfind.read_propfind(b"", 64)?
+    let plan = teos.listing.listing_plan(q)
+    for _i in 0..11000 { plan.declarations.push("&quot;") }
+    let entry = teos.listing.ListingEntry {
+        href: "/", kind: .Directory, is_root: true, name: "", size: 0, last_modified: "M", content_type: "", etag: "",
+    }
+    let listing = Listing { plan: plan, entries: [entry], next: 0, ended: false }
+    let out: Vec<u8> = []
+    listing.render(mut out)
+    assert(out.len() > LISTING_CHUNK)
+    assert(listing.ended)
+    let size = out.len()
+    listing.render(mut out)
+    assert(out.len() == size)
+}
+
+test "PA-15 a duplicated directory entry across measurement batches" {
+    let q = teos.propfind.read_propfind(b"", 64)?
+    let plan = teos.listing.listing_plan(q)
+    let listing = Listing { plan: plan.clone(), entries: [], next: 0, ended: false }
+    let scan = ListingScan { names: [], kids: [], sorted: true, next: 0, now: 1,
+        listing: listing, small: plan, extra: 0, length: 0 }
+    let m = Meta { kind: .File, dev: 1, ino: 1, size: 2, mtime_sec: 1, mtime_nsec: 0, ctime_sec: 1, ctime_nsec: 0 }
+    for _i in 0..1025 { scan.kids.push(Child { name: "same", meta: m }) }
+    assert(!scan.measure())
+    let length = scan.length
+    assert(scan.measure())
+    assert(scan.listing.entries.len() == 1)
+    assert(scan.length == length)
+}
+
+test "LG-7 sendfile failures" {
+    assert(transfer_error(116) == "read_error")
+    assert(transfer_error(5) == "read_error")
+    for code in [100i32, 101, 102, 103, 104, 107, 108, 110, 111, 112, 113] {
+        assert(transfer_error(code) == "client_closed")
+    }
+}
+
+priv fn test_connection() -> Conn {
+    let cfg = Config { root: 0, max_connections: 1, header_ns: 1, body_ns: 1, idle_ns: 1, stall_ns: 1, grace_ns: 1 }
+    Conn.new(1, "", 1, true, 0, cfg)
+}
+
+test "CN-1 insert close exactly once before the body" {
+    let c = test_connection()
+    c.state = SENDING
+    c.out = std.bytes.of_str("X\r\n\r\nbody")
+    c.head_len = 5
+    c.stop_after_reply(99)
+    c.stop_after_reply(99)
+    assert(ascii(c.out) == "X\r\nConnection: close\r\n\r\nbody")
+    assert(c.head_len == c.out.len() - 4)
+}
+
+test "LG-5 pipelined arrivals survive partial consumption" {
+    let c = test_connection()
+    c.input = [1, 2, 3, 4]
+    c.arrivals = [(2, 10), (4, 20)]
+    consume(mut c, 1)
+    assert(c.arrivals[0].1 == 10)
+    consume(mut c, 1)
+    assert(c.arrivals[0].1 == 20)
+    consume(mut c, 2)
+    assert(c.arrivals.len() == 0)
+}
+
+test "GE-6 tag fits" {
+    let max: u64 = 18446744073709551615
+    let m = Meta { kind: .File, dev: max, ino: max, size: max, mtime_sec: max, mtime_nsec: 999999999, ctime_sec: max, ctime_nsec: 999999999 }
+    assert(etag(m).len() <= 128)
+}
+
+priv fn test_config() -> Config {
+    Config { root: -1, max_connections: 1, header_ns: 1000000000, body_ns: 1000000000,
+        idle_ns: 1000000000, stall_ns: 1000000000, grace_ns: 1000000000 }
+}
+
+priv fn blocked_connection() -> (Conn, i32) needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let (a, b) = std.os.unix_pair_nonblocking()?
+    let fd = std.os.into_raw(move a)
+    let peer = std.os.into_raw(move b)
+    let bytes: Vec<u8> = Vec.filled(65536, 0u8)
+    for _i in 0..256 {
+        try {
+            let _ = Posix.send(fd, bytes.view_of(), MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == EAGAIN { return (Conn.new(fd, "", 1, true, 0, test_config()), peer) }
+                fail std.os.Errno { code }
+            },
+        }
+    }
+    fail std.os.Errno { code: 0 }
+}
+
+priv fn drain_peer(peer: i32) needs { Posix } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    for _i in 0..256 {
+        let n = try { Posix.recv(peer, mut buf.items.slice_mut(0, 65536), 0)? } catch {
+            std.os.Errno { code } => { assert(code == EAGAIN); return },
+        }
+        assert(n > 0)
+    }
+    fail std.os.Errno { code: 0 }
+}
+
+priv fn received(peer: i32) -> str needs { Posix } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = Posix.recv(peer, mut buf.items.slice_mut(0, 1024), 0)?
+    ascii(buf.slice(0, n.to_u64()))
+}
+
+test "CN-10 LG-5 a blocked first send starts one stall interval and leaves no line" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: c.fd }
+        let cfg = test_config()
+        let now = std.sys.Clock.now()
+        begin(mut c, Reply.of(200, "", false), now, cfg, false, true, false, false)
+        c.push(mut log, now, cfg, false)
+        let until = c.stall_at
+        assert(c.out_at == 0 && until >= now + cfg.stall_ns && until < std.u64.MAX)
+        c.push(mut log, now + 1, cfg, false)
+        assert(c.stall_at == until)
+        turn(mut c, mut log, 0, until, cfg, false)
+        assert(c.state == DEAD && !log.waiting())
+    }
+}
+
+test "CN-10 LG-5 LG-7 progress renews the stall and a begun response leaves one cut line" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let (sink, reader) = blocked_connection()?
+        defer close_quietly(sink.fd)
+        defer close_quietly(reader)
+        let log = Log { pending: [], at: 0, fd: sink.fd }
+        let cfg = test_config()
+        let reply = Reply.empty(200, "", false)
+        reply.length = 2 * SEND_TURN
+        reply.body = Vec.filled(reply.length, 65u8)
+        begin(mut c, move reply, 0, cfg, false, true, false, false)
+        c.advance(mut log, 0, cfg, false)
+        assert(c.stall_at == cfg.stall_ns && c.out_at == 0)
+        drain_peer(peer)?
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.stall_ns / 2))
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        let sent = c.body_sent
+        assert(sent > 0 && c.stall_at == cfg.stall_ns + cfg.stall_ns / 2)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.stall_ns / 2))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == SENDING && !log.waiting())
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.stall_ns / 2))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == DEAD && log.waiting())
+        let line = ascii(log.pending)
+        assert(line.contains("\"body_bytes\":$sent,"))
+        assert(line.ends_with("\"outcome\":\"cut\",\"cut_reason\":\"send_stall\"}\n"))
+        assert(line.lines().len() == 1)
+    }
+}
+
+priv fn expect_body(mut c: Conn, mut log: Log, cfg: Config) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    c.input = std.bytes.of_str("PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n")
+    c.advance(mut log, std.sys.Clock.now(), cfg, false)
+}
+
+priv fn retry_first(status: u64) needs { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let (c, peer) = blocked_connection()?
+    defer close_quietly(peer)
+    defer close_quietly(c.fd)
+    let cfg = test_config()
+    let start = std.sys.Clock.now()
+    let interval = teos.values.RESPONSE_START_SECONDS * 1000000000
+    cfg.stall_ns = 5 * interval
+    let log = Log { pending: [], at: 0, fd: 2 }
+    c.admitted = status != 503
+    begin(mut c, Reply.of(status, "", !c.admitted), start, cfg, false, true, false, false)
+    c.advance(mut log, start, cfg, false)
+    assert(c.state == SENDING && c.out_at == 0)
+    drain_peer(peer)?
+    // Room can return before the next POLLOUT notification.
+    turn(mut c, mut log, 0, start + interval, cfg, false)
+    assert(c.state != SENDING)
+    assert(received(peer)?.starts_with("HTTP/1.1 $status "))
+}
+
+test "CN-15 retry a blocked first response byte even without POLLOUT" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        retry_first(200)?
+    }
+}
+
+test "CN-22 retry the first byte of a 503 even without POLLOUT" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        retry_first(503)?
+    }
+}
+
+test "HT-38 retry a blocked 100 even without POLLOUT" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let cfg = test_config()
+        let interval = teos.values.RESPONSE_START_SECONDS * 1000000000
+        cfg.stall_ns = 5 * interval
+        cfg.body_ns = 2 * interval
+        expect_body(mut c, mut log, cfg)
+        drain_peer(peer)?
+        std.sys.Clock.Test.advance(std.time.nanos(interval))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == BODY)
+        assert(received(peer)? == "HTTP/1.1 100 Continue\r\n\r\n")
+        assert(c.deadline == interval + cfg.body_ns)
+    }
+}
+
+test "CN-10 HT-38 LG-5 a blocked 100 has only a stall deadline until input arrives" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: c.fd }
+        let cfg = test_config()
+        cfg.stall_ns = 5 * cfg.body_ns
+        expect_body(mut c, mut log, cfg)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state != DEAD && c.status == 0)
+        std.sys.Clock.Test.advance(std.time.nanos(4 * cfg.body_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == DEAD && c.status == 0 && !log.waiting())
+    }
+}
+
+test "CN-9 CN-10 a 408 replaces an unstarted 100 without extending the stall" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let cfg = test_config()
+        cfg.stall_ns = 5 * cfg.body_ns
+        expect_body(mut c, mut log, cfg)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns / 2))
+        let _ = Posix.send(peer, b"<", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.input.len() == 0)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == SENDING && c.status == 408)
+        turn(mut c, mut log, 0, cfg.stall_ns, cfg, false)
+        assert(c.state == DEAD && c.out_at == 0)
+    }
+}
+
+test "HT-23 CN-15 recheck input before the first byte even on writable alone" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let cfg = test_config()
+        expect_body(mut c, mut log, cfg)
+        drain_peer(peer)?
+        let _ = Posix.send(peer, b"<a>", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        assert(received(peer)?.starts_with("HTTP/1.1 400 "))
+    }
+}
+
+test "HT-23 a framing refusal drops a blocked 100" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let cfg = test_config()
+        let log = Log { pending: [], at: 0, fd: 2 }
+        c.input = std.bytes.of_str("PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")
+        c.advance(mut log, std.sys.Clock.now(), cfg, false)
+        let _ = Posix.send(peer, b"z", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.state == SENDING && c.status == 400)
+        drain_peer(peer)?
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        assert(received(peer)?.starts_with("HTTP/1.1 400 "))
+    }
+}
+
+test "CN-9 HT-23 finish a started 100 before the 408 even if FIN comes later" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let cfg = test_config()
+        cfg.stall_ns = 5 * cfg.body_ns
+        expect_body(mut c, mut log, cfg)
+        c.interim_at = 9
+        let _ = Posix.send(peer, b"<", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.status == 408)
+        let _ = Posix.shutdown(peer, 1)?
+        drain_peer(peer)?
+        turn(mut c, mut log, POLLIN | POLLOUT, std.sys.Clock.now(), cfg, false)
+        assert(received(peer)?.starts_with("100 Continue\r\n\r\nHTTP/1.1 408 "))
+        assert(c.state == DEAD)
+    }
+}
+
+test "CN-9 HT-38 a resumed 100 does not restart a body interval already running" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let cfg = test_config()
+        cfg.stall_ns = 5 * cfg.body_ns
+        expect_body(mut c, mut log, cfg)
+        c.interim_at = 9
+        let _ = Posix.send(peer, b"<", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns / 2))
+        drain_peer(peer)?
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        assert(received(peer)? == "100 Continue\r\n\r\n")
+        assert(c.state == BODY && c.deadline == cfg.body_ns)
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.body_ns / 2))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(received(peer)?.starts_with("HTTP/1.1 408 "))
+    }
+}
+
+test "CN-10 LG-5 a stall cuts a partial 100 without a final status or a line" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: c.fd }
+        let cfg = test_config()
+        cfg.body_ns = 2 * cfg.stall_ns
+        c.input = std.bytes.of_str("PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n")
+        let now = std.sys.Clock.now()
+        c.advance(mut log, now, cfg, false)
+        assert(c.state == BODY && c.continuing())
+        assert(c.stall_at >= now + cfg.stall_ns && c.stall_at < std.u64.MAX)
+        let until = c.stall_at
+        c.interim_at = 7
+        c.input = [1]
+        c.advance(mut log, now, cfg, false)
+        assert(c.interim_at == 7 && c.stall_at == until)
+        turn(mut c, mut log, 0, until, cfg, false)
+        assert(c.state == DEAD && c.status == 0 && !log.waiting())
+    }
+}
+
+test "CN-21 FIN with a partial body closes even behind a blocked 100" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let cfg = test_config()
+        let log = Log { pending: [], at: 0, fd: 2 }
+        c.input = std.bytes.of_str("PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n")
+        c.advance(mut log, std.sys.Clock.now(), cfg, false)
+        assert(c.state == BODY && c.continuing())
+        let _ = Posix.send(peer, b"<", MSG_NOSIGNAL)?
+        let _ = Posix.shutdown(peer, 1)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.eof && c.state == DEAD && c.status == 0)
+    }
+}
+
+test "CN-21 FIN with a complete chunked body still gets its answer after a blocked 100" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (c, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        let cfg = test_config()
+        let log = Log { pending: [], at: 0, fd: 2 }
+        c.input = std.bytes.of_str("PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")
+        c.advance(mut log, std.sys.Clock.now(), cfg, false)
+        assert(c.state == BODY && c.continuing())
+        let _ = Posix.send(peer, b"3\r\n<a>\r\n0\r\n\r\n", MSG_NOSIGNAL)?
+        let _ = Posix.shutdown(peer, 1)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.eof && c.state == SENDING)
+        drain_peer(peer)?
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        // The entire body arrived, but its XML is malformed.
+        assert(c.state == DEAD && c.status == 400)
+        assert(received(peer)?.starts_with("HTTP/1.1 400 "))
+    }
+}
+
+test "CN-9 a resumed 100 sends just the suffix and starts a fresh body interval" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, 0, test_config())
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        c.state = BODY
+        c.deadline = std.u64.MAX
+        c.interim_at = 9
+        c.body = .Some(teos.wire.BodyReader.new(.ContentLength, 9, true,
+            teos.wire.BodyLimits { body_bytes: 10, framing_bytes: 10 }))
+        let now = std.sys.Clock.now()
+        c.advance(mut log, now, test_config(), false)
+        assert(c.state == BODY && c.deadline >= now + test_config().body_ns)
+        let bytes: Vec<u8> = Vec.filled(64, 0u8)
+        let n = Posix.recv(peer, mut bytes.items.slice_mut(0, 64), 0)?
+        assert(ascii(bytes.slice(0, n.to_u64())) == "100 Continue\r\n\r\n")
+    }
+}
+
+test "LG-9 LG-10 count only the unwritten suffix, lose whole lines and keep order" {
+    let max = teos.values.LOG_PENDING_BYTES
+    let log = Log { pending: Vec.filled(max - 1, 65u8), at: 1, fd: 2 }
+    log.enqueue("E\n")
+    assert(log.pending.len() - log.at == max)
+    log.enqueue("lost\n")
+    assert(log.pending.len() - log.at == max)
+    log.at = log.pending.len() - 3
+    log.enqueue("F\n")
+    assert(log.at == 0 && ascii(log.pending) == "AE\nF\n")
+}
+
+test "LG-9 LG-10 a slow reader resumes at the first unwritten byte" {
+    provide { Posix, std.os.Libc, std.sys.Clock.Test } {
+        let (sink, peer) = blocked_connection()?
+        defer close_quietly(peer)
+        defer close_quietly(sink.fd)
+        let log = Log { pending: [65, 66], at: 1, fd: sink.fd }
+        log.line("note", ",\"extra\":1")
+        std.sys.Clock.Test.advance(std.time.nanos(teos.values.TIMING_TOLERANCE_SECONDS * 1000000000))
+        log.line("note", ",\"extra\":2")
+        assert(log.at == 1)
+        let tail = ascii(log.pending.slice(log.at, log.pending.len()))
+        assert(tail.starts_with("B{") && tail.contains("\"extra\":1}\n{") && tail.ends_with("\"extra\":2}\n"))
+        drain_peer(peer)?
+        log.flush()
+        assert(!log.waiting())
+        assert(received(peer)? == tail)
+    }
+}
+
+test "LG-1 the stop snapshot starts the request at the first read after idle" {
+    provide { Posix, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        c.started_ns = 0
+        c.stop_after_reply(std.u64.MAX)
+        let _ = Posix.send(peer, b"GET /", MSG_NOSIGNAL)?
+        assert(c.fill(cfg))
+        assert(c.started_ns > 0 && c.started_ns == c.arrivals[0].1)
+        assert(c.deadline == c.started_ns + cfg.header_ns)
+        let first = c.started_ns
+        let _ = Posix.send(peer, b" HTTP/1.1\r\nHost: x\r\n\r\n", MSG_NOSIGNAL)?
+        assert(c.fill(cfg))
+        assert(c.started_ns == first)
+    }
+}
+
+test "CN-12 each accept in one batch starts its own idle interval" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let local: u32 = 0x7f000001
+        let server = std.os.tcp_listen(local, 0, 2)?
+        defer std.os.close_quiet(move server)
+        std.os.set_nonblocking(server)?
+        let client = std.os.tcp_connect(local, std.os.port_of(server)?, .None)?
+        defer std.os.close_quiet(move client)
+        let next = std.os.tcp_connect(local, std.os.port_of(server)?, .None)?
+        defer std.os.close_quiet(move next)
+        let cfg = test_config()
+        cfg.max_connections = 2
+        let conns: Vec<Conn> = []
+        let log = Log { pending: [], at: 0, fd: 2 }
+        std.sys.Clock.Test.set_step(std.time.nanos(17u64))
+        accept_all(mut conns, mut log, server.borrow().raw_fd(), cfg)
+        for c in mut conns { c.kill() }
+        assert(conns.len() == 2)
+        assert(conns[0].deadline == cfg.idle_ns)
+        assert(conns[1].deadline == cfg.idle_ns + 17)
+    }
+}
+
+test "CN-7 the final head bytes reported by poll precede expiry during the turn" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let _ = Posix.send(peer, b"OPTIONS * HTTP/1.1\r\nHost: x\r\n", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.state == READING && c.input.len() > 0)
+        let _ = Posix.send(peer, b"\r\n", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, c.deadline, cfg, false)
+        assert(c.status == 200)
+    }
+}
+
+test "CN-8 and CN-7 read bytes arriving after the poll snapshot before expiry" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Test } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let _ = Posix.send(peer, b"OPTIONS * HTTP/1.1\r\nHost: x\r\n", MSG_NOSIGNAL)?
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.idle_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == READING && c.input.len() > 0)
+        let _ = Posix.send(peer, b"\r\n", MSG_NOSIGNAL)?
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.header_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.status == 200)
+        // EAGAIN on a genuinely silent connection leaves the next expiry intact.
+        std.sys.Clock.Test.advance(std.time.nanos(cfg.idle_ns))
+        turn(mut c, mut log, 0, std.sys.Clock.now(), cfg, false)
+        assert(c.state == DEAD)
+    }
+}
+
+test "CN-9 read the chunk terminator after the poll snapshot even across a full input buffer" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let _ = Posix.send(peer, b"PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 0\r\nTransfer-Encoding: chunked\r\n\r\n", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.state == BODY)
+        let chunk = std.bytes.of_str("10000\r\n")
+        for _i in 0..65536 { chunk.push('x') }
+        for b in std.bytes.of_str("\r\n0\r\n\r\n") { chunk.push(b) }
+        let n = Posix.send(peer, chunk.view_of(), MSG_NOSIGNAL)?
+        assert(n.to_u64() == chunk.len())
+        turn(mut c, mut log, 0, c.deadline, cfg, false)
+        // The entire body arrived with invalid XML.
+        assert(c.status == 400)
+    }
+}
+
+test "CN-21 FIN after the poll snapshot overrides a head timeout" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        let _ = Posix.send(peer, b"GET /", MSG_NOSIGNAL)?
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        let _ = Posix.shutdown(peer, 1)?
+        turn(mut c, mut log, 0, c.deadline, cfg, false)
+        assert(c.state == DEAD && c.status == 0)
+    }
+}
+
+test "CN-10 a pipeline yields with a finite wait and resumes on writable" {
+    provide { Posix, std.os.FdAtSys, std.os.Libc, std.sys.Clock.Live } {
+        let (a, b) = std.os.unix_pair_nonblocking()?
+        let cfg = test_config()
+        let c = Conn.new(std.os.into_raw(move a), "", 1, true, std.sys.Clock.now(), cfg)
+        let peer = std.os.into_raw(move b)
+        defer close_quietly(peer)
+        defer close_quietly(c.fd)
+        let log = Log { pending: [], at: 0, fd: 2 }
+        for _i in 0..6 {
+            let _ = Posix.send(peer, b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n", MSG_NOSIGNAL)?
+        }
+        turn(mut c, mut log, POLLIN, std.sys.Clock.now(), cfg, false)
+        assert(c.state == SENDING && c.out_at == 0 && c.stall_at < std.u64.MAX)
+        turn(mut c, mut log, POLLOUT, std.sys.Clock.now(), cfg, false)
+        assert(c.state == READING && c.input.len() == 0)
+    }
+}

@@ -1,0 +1,122 @@
+namespace teos.xml
+
+/// "ok", "doctype", "encoding" or "malformed".
+priv fn verdict(d: [u8]) -> str {
+    try {
+        let _doc = parse_xml(d)?
+        "ok"
+    } catch {
+        XmlRefused { why } => match why {
+            .Doctype => "doctype",
+            .Encoding => "encoding",
+            .Malformed => "malformed",
+        },
+    }
+}
+
+priv fn says(want: str, docs: Vec<str>) -> bool {
+    for doc in docs {
+        if verdict(std.bytes.of_str(doc)) != want {
+            let _shown = dbg(doc.clone())
+            return false
+        }
+    }
+    true
+}
+
+test "well-formed documents" {
+    assert says("ok", [
+        "<a/>", "<a />", "<a></a >", "<a b='1' c=\"2\"/>", "<a>x &lt;&gt;&amp;&apos;&quot; &#65;&#x10FFFF;</a>",
+        "<a><![CDATA[ <&]] > ]]></a>", "<!----><a><!-- - --></a><!-- z -->\n", "<?p?><a><?q x ?>?></a><?xml-style s?>",
+        "<?xml version=\"1.0\"?><a/>", "<?xml version='1.1' encoding='UTF-8' standalone='no' ?>\r\n<a/>",
+        "<?xml version=\"1.0\" standalone=\"yes\"?><a/>", "<a>]] &gt; ]></a>", "<_a-1.b·/>", "<é Ж=\"1\"/>",
+        "<a a=\">]]>\"/>", "<p:a xmlns:p=\"u\" p:x=\"1\" x=\"2\"/>", "<a xmlns=\"u\"><b xmlns=\"\"/></a>",
+        "<a xml:lang=\"en\"/>", "<a xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>",
+        "<a xmlns:p=\"u\" xmlns:q=\"v\" p:x=\"\" q:x=\"\"/>", "<p:a xmlns:p=\"u\"><b xmlns:p=\"v\"/><p:c/></p:a>",
+    ])
+}
+
+test "names, roots and tags" {
+    assert says("malformed", [
+        "", " \r\n", "hello", "<a>", "<a></b>", "<a></a", "<a/><a/>", "<a/>x", "x<a/>", "<1a/>", "<-a/>", "< a/>", "<a/ >",
+        "<a></ a>", "</a>", "<a><b></a></b>", "<a><![x]]></a>", "<a><!ELEMENT></a>", "<a/><!DOCTYPE a>",
+    ])
+}
+
+test "attributes" {
+    assert says("malformed", [
+        "<a b=1/>", "<a b/>", "<a b=\"1\"c=\"2\"/>", "<a b=\"1\" b=\"1\"/>", "<a b=\"<\"/>", "<a b=\"&\"/>", "<a b=\"1/>",
+        "<a xmlns:p=\"u\" xmlns:q=\"u\" p:x=\"\" q:x=\"\"/>", "<a xmlns:p=\"a b\" xmlns:q=\"a&#32;b\" p:x=\"\" q:x=\"\"/>",
+        "<a xmlns:p=\"u\" xmlns:p=\"v\"/>",
+    ])
+}
+
+test "text, references, comments, instructions and the declaration" {
+    assert says("malformed", [
+        "<a>]]></a>", "<a>&x;</a>", "<a>&</a>", "<a>&#;</a>", "<a>&#x;</a>", "<a>&#0;</a>", "<a>&#8;</a>", "<a>&#xD800;</a>",
+        "<a>&#xFFFE;</a>", "<a>&#x110000;</a>", "<a>&#99999999999999999999;</a>", "<a>&#X41;</a>", "<a><!-- -- --></a>",
+        "<a><!-- ---></a>", "<a><!--></a>", "<a><![CDATA[x</a>", "<a><?p </a>", "<a><?xml v?></a>", "<a><?XmL?></a>",
+        "<a><?p:q?></a>", "<a><??></a>", " <?xml version=\"1.0\"?><a/>", "<?xml?><a/>", "<?xml encoding=\"utf-8\"?><a/>",
+        "<?xml version=\"2.0\"?><a/>", "<?xml version=\"1.0\"encoding=\"utf-8\"?><a/>",
+        "<?xml version=\"1.0\" standalone=\"maybe\"?><a/>",
+    ])
+}
+
+test "namespaces" {
+    assert says("malformed", [
+        "<p:a/>", "<a p:x=\"1\"/>", "<a:b:c xmlns:a=\"u\"/>", "<:a/>", "<a:/>", "<a:1 xmlns:a=\"u\"/>", "<a xmlns:p=\"\"/>",
+        "<a xmlns:xmlns=\"u\"/>", "<a xmlns:xml=\"u\"/>", "<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>",
+        "<a xmlns=\"http://www.w3.org/XML/1998/namespace\"/>", "<a xmlns:p=\"http://www.w3.org/2000/xmlns/\"/>",
+        "<xmlns:a/>", "<a><b xmlns:p=\"u\"/><p:c/></a>",
+    ])
+}
+
+test "characters, encodings and document types" {
+    assert verdict(b"\xef\xbb\xbf<a/>") == "ok"
+    assert verdict(b"<a>\x00</a>") == "malformed"
+    assert verdict(b"<a>\x0b</a>") == "malformed"
+    assert verdict(b"<a>\xef\xbf\xbe</a>") == "malformed"
+    assert verdict(b"<a>\xef\xbf\xbd\t\x7f</a>") == "ok"
+    assert verdict(b"<a>\xff</a>") == "encoding"
+    assert verdict(b"<a>\xc0\xaf</a>") == "encoding"
+    assert verdict(b"<a>\xed\xa0\x80</a>") == "encoding"
+    assert verdict(b"<a>\xc3") == "encoding"
+    assert verdict(b"\xff\xfe<\x00a\x00/\x00>\x00") == "encoding"
+    assert verdict(b"<!DOCTYPE a><a>\xff</a>") == "doctype"
+    assert says("encoding", ["<?xml version=\"1.0\" encoding=\"latin1\"?><a/>"])
+    assert says("doctype", ["<!DOCTYPE a><a/>", "<?xml version=\"1.0\"?>\n<!-- c --><!DOCTYPE a [", "<!DOCTYPE"])
+}
+
+test "every prefix of a document is decided, none traps" {
+    let whole = std.bytes.of_str("<?xml version=\"1.0\"?><!--c--><p:a xmlns:p=\"u\" b='&#x41;'><![CDATA[x]]><?p q?>&amp;é</p:a>")
+    for n in 0..whole.len() {
+        assert verdict(whole.view_of()[0..n]) != "ok"
+    }
+    assert verdict(whole) == "ok"
+}
+
+test "depth is data: 64 KiB of nested elements" {
+    let d = std.bytes.Bytes.new()
+    for _i in 0..9360 {
+        d.push_str("<a>")
+    }
+    for _i in 0..9360 {
+        d.push_str("</a>")
+    }
+    let levels = try {
+        parse_xml(d.view_of())?.levels
+    } catch {
+        XmlRefused { .. } => 0,
+    }
+    assert levels == 9360
+}
+
+test "64 KiB of attributes and declarations on one element" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<a")
+    for i in 0..3000 {
+        d.push_str(" xmlns:p$i=\"u$i\" p$i:x=\"\"")
+    }
+    d.push_str("/>")
+    assert verdict(d.view_of()) == "ok"
+}

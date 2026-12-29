@@ -1,0 +1,104 @@
+// list_members, grammar entity_tag, GE-17 and GE-26. Header values are bytes.
+namespace teos.etags
+
+/// GE-17: `*`, or the tags up to the first member that is not one.
+pub struct Tags {
+    pub any: bool
+    pub tags: Vec<Vec<u8>>
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn push_member(mut out: Vec<Vec<u8>>, text: [u8], from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a < b && blank(text[a]) { a += 1 }
+    while b > a && blank(text[b - 1]) { b -= 1 }
+    if a == b { return }
+    let member: Vec<u8> = []
+    for i in a..b { member.push(text[i]) }
+    out.push(move member)
+}
+
+/// The members of a comma-separated list; a comma inside a pair of quotes does not separate.
+pub fn list_members(text: [u8]) -> Vec<Vec<u8>> {
+    let n = text.len()
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    // After a quote without a next one there is none left to look for.
+    let unpaired = false
+    while i < n {
+        if text[i] == '"' && !unpaired {
+            let j = i + 1
+            while j < n && text[j] != '"' { j += 1 }
+            if j < n { i = j + 1 } else {
+                unpaired = true
+                i += 1
+            }
+        } else if text[i] == ',' {
+            push_member(mut out, text, start, i)
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    push_member(mut out, text, start, n)
+    out
+}
+
+/// Where the quoted part begins: 2 after `W/`.
+priv fn opaque_start(tag: [u8]) -> u64 {
+    if tag.len() >= 2 && tag[0] == 'W' && tag[1] == '/' { 2 } else { 0 }
+}
+
+/// The grammar entity_tag.
+pub fn entity_tag(member: [u8]) -> bool {
+    let n = member.len()
+    let s = opaque_start(member)
+    if n < s + 2 || member[s] != '"' || member[n - 1] != '"' { return false }
+    for i in (s + 1)..(n - 1) {
+        let c = member[i]
+        if c <= 32 || c == '"' || c == 127 { return false }
+    }
+    true
+}
+
+/// GE-17 over the values of all headers of one name, joined with a comma.
+pub fn parse_list(list: [u8]) -> Tags {
+    let tags: Vec<Vec<u8>> = []
+    if list.len() == 1 && list[0] == '*' { return Tags { any: true, tags } }
+    let members = list_members(list)
+    for i in 0..members.len() {
+        if !entity_tag(members[i]) { break }
+        tags.push(members[i].clone())
+    }
+    Tags { any: false, tags }
+}
+
+priv fn equal_from(tag: [u8], from: u64, etag: [u8]) -> bool {
+    if tag.len() - from != etag.len() { return false }
+    for i in 0..etag.len() {
+        if tag[from + i] != etag[i] { return false }
+    }
+    true
+}
+
+/// GE-26 if_match, strong comparison. `etag` is the strong tag of the file with its quotes.
+pub fn if_match(list: Tags, etag: [u8]) -> bool {
+    if list.any { return true }
+    for i in 0..list.tags.len() {
+        if equal_from(list.tags[i], 0, etag) { return true }
+    }
+    false
+}
+
+/// GE-26 if_none_match, weak comparison.
+pub fn if_none_match(list: Tags, etag: [u8]) -> bool {
+    if list.any { return true }
+    for i in 0..list.tags.len() {
+        if equal_from(list.tags[i], opaque_start(list.tags[i]), etag) { return true }
+    }
+    false
+}

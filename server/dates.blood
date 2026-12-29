@@ -1,0 +1,219 @@
+// HTTP dates (grammars date_imf, date_rfc850, date_asctime; vocabulary `date`) and GE-4.
+// Times are whole seconds since 1970 UTC, negative before.
+namespace teos.dates
+
+/// 9999-12-31 23:59:59, the last instant date_imf can write.
+const LAST_SECOND: i64 = 253402300799
+
+const WEEKDAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+const LONG_WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A date and time of the proleptic Gregorian calendar; second 60 is allowed.
+@derive(Copy, Eq)
+pub struct Civil {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+}
+
+/// GE-4: `modified` is the file time rounded down to a second.
+pub fn last_modified(modified: i64, now: i64) -> i64 {
+    let capped = if modified < now { modified } else { now }
+    if capped > 0 { capped } else { 0 }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Days since 1970-01-01 of a date of year 0 or later.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The date and time of an instant, clamped to the years 0 to 9999.
+pub fn civil(t: i64) -> Civil {
+    let s = if t > LAST_SECOND { LAST_SECOND } else if t < -62167219200 { -62167219200 } else { t }
+    let days = floor_div(s, 86400)
+    let rest = s - days * 86400
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Civil { year, month, day, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60 }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, value: i64, digits: u64) {
+    let scale: i64 = if digits == 4 { 1000 } else { 10 }
+    while scale > 0 {
+        out.push_byte('0' + (value / scale % 10).to_u8())
+        scale /= 10
+    }
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`; `t` below 0 is written as 0.
+pub fn format_imf(t: i64) -> str {
+    let s = if t < 0 { 0 } else if t > LAST_SECOND { LAST_SECOND } else { t }
+    let c = civil(s)
+    // 1970-01-01 was a Thursday.
+    let weekday = ((s / 86400 + 4) % 7).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str(WEEKDAYS[weekday])
+    out.push_str(", ")
+    push_padded(mut out, c.day, 2)
+    out.push_byte(' ')
+    out.push_str(MONTHS[(c.month - 1).to_u64()])
+    out.push_byte(' ')
+    push_padded(mut out, c.year, 4)
+    out.push_byte(' ')
+    push_padded(mut out, c.hour, 2)
+    out.push_byte(':')
+    push_padded(mut out, c.minute, 2)
+    out.push_byte(':')
+    push_padded(mut out, c.second, 2)
+    out.push_str(" GMT")
+    // Only ASCII was pushed.
+    out.to_str() ?? ""
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn exists(c: Civil) -> bool {
+    c.month >= 1 && c.month <= 12 && c.day >= 1 && c.day <= days_in_month(c.year, c.month) && c.hour < 24 && c.minute < 60 && c.second <= 60
+}
+
+priv fn instant(c: Civil) -> Option<i64> {
+    if !exists(c) { return .None }
+    .Some(days_from_civil(c.year, c.month, c.day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second)
+}
+
+/// `text` stands at `at` in `v`.
+priv fn has(v: [u8], at: u64, text: str) -> bool {
+    let n = text.len()
+    if at > v.len() || v.len() - at < n { return false }
+    for i in 0..n {
+        if v[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// `count` decimal digits at `at`.
+priv fn digits(v: [u8], at: u64, count: u64) -> Option<i64> {
+    if at > v.len() || v.len() - at < count { return .None }
+    let value: i64 = 0
+    for i in 0..count {
+        let c = v[at + i]
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn month_at(v: [u8], at: u64) -> Option<i64> {
+    let m: i64 = 1
+    for i in 0..12 {
+        if has(v, at, MONTHS[i]) { return .Some(m) }
+        m += 1
+    }
+    .None
+}
+
+/// `HH:MM:SS` at `at`, put into a date.
+priv fn with_time(v: [u8], at: u64, year: i64, month: i64, day: i64) -> Option<Civil> {
+    let .Some(hour) = digits(v, at, 2) else { return .None }
+    let .Some(minute) = digits(v, at + 3, 2) else { return .None }
+    let .Some(second) = digits(v, at + 6, 2) else { return .None }
+    if !has(v, at + 2, ":") || !has(v, at + 5, ":") { return .None }
+    .Some(Civil { year, month, day, hour, minute, second })
+}
+
+priv fn parse_imf(v: [u8]) -> Option<i64> {
+    if v.len() != 29 || !has(v, 3, ", ") || !has(v, 7, " ") || !has(v, 11, " ") || !has(v, 16, " ") || !has(v, 25, " GMT") { return .None }
+    let named = false
+    for i in 0..7 {
+        if has(v, 0, WEEKDAYS[i]) { named = true }
+    }
+    if !named { return .None }
+    let .Some(day) = digits(v, 5, 2) else { return .None }
+    let .Some(month) = month_at(v, 8) else { return .None }
+    let .Some(year) = digits(v, 12, 4) else { return .None }
+    let .Some(c) = with_time(v, 17, year, month, day) else { return .None }
+    instant(c)
+}
+
+priv fn parse_asctime(v: [u8]) -> Option<i64> {
+    if v.len() != 24 || !has(v, 3, " ") || !has(v, 7, " ") || !has(v, 10, " ") || !has(v, 19, " ") { return .None }
+    let named = false
+    for i in 0..7 {
+        if has(v, 0, WEEKDAYS[i]) { named = true }
+    }
+    if !named { return .None }
+    let .Some(month) = month_at(v, 4) else { return .None }
+    let .Some(day) = (if v[8] == ' ' { digits(v, 9, 1) } else { digits(v, 8, 2) }) else { return .None }
+    let .Some(year) = digits(v, 20, 4) else { return .None }
+    let .Some(c) = with_time(v, 11, year, month, day) else { return .None }
+    instant(c)
+}
+
+priv fn not_later(a: Civil, b: Civil) -> bool {
+    if a.year != b.year { return a.year < b.year }
+    if a.month != b.month { return a.month < b.month }
+    if a.day != b.day { return a.day < b.day }
+    if a.hour != b.hour { return a.hour < b.hour }
+    if a.minute != b.minute { return a.minute < b.minute }
+    a.second <= b.second
+}
+
+/// The year of two digits is the latest one in which the date exists and is not later than 50 years on.
+priv fn parse_rfc850(v: [u8], now: i64) -> Option<i64> {
+    let at: u64 = 0
+    for i in 0..7 {
+        if has(v, 0, LONG_WEEKDAYS[i]) { at = LONG_WEEKDAYS[i].len() }
+    }
+    if at == 0 || v.len() != at + 24 { return .None }
+    if !has(v, at, ", ") || !has(v, at + 4, "-") || !has(v, at + 8, "-") || !has(v, at + 11, " ") || !has(v, at + 20, " GMT") { return .None }
+    let .Some(day) = digits(v, at + 2, 2) else { return .None }
+    let .Some(month) = month_at(v, at + 5) else { return .None }
+    let .Some(short) = digits(v, at + 9, 2) else { return .None }
+    let .Some(read) = with_time(v, at + 12, 0, month, day) else { return .None }
+    let present = civil(now)
+    let limit = Civil { year: present.year + 50, month: present.month, day: present.day, hour: present.hour, minute: present.minute, second: present.second }
+    let year = limit.year / 100 * 100 + short
+    while year >= 0 {
+        let c = Civil { year, month, day, hour: read.hour, minute: read.minute, second: read.second }
+        if exists(c) && not_later(c, limit) { return instant(c) }
+        year -= 100
+    }
+    .None
+}
+
+/// One of the three forms; .None for any other text and for a date that does not exist.
+pub fn parse(value: [u8], now: i64) -> Option<i64> {
+    if parse_imf(value) is .Some(t) { return .Some(t) }
+    if parse_asctime(value) is .Some(t) { return .Some(t) }
+    parse_rfc850(value, now)
+}

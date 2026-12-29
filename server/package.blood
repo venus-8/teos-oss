@@ -1,0 +1,10 @@
+Package {
+    name: "teos"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "teos.main"
+    caps: [.Env, .Clock, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: ["socket", "setsockopt", "bind", "listen", "accept4", "recv", "send", "shutdown", "close", "poll", "openat", "statx", "faccessat", "sendfile", "sigprocmask", "signalfd", "read", "write", "fcntl", "getrlimit", "setrlimit", "__errno_location"]
+    }
+}

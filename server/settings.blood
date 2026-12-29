@@ -1,0 +1,247 @@
+// PR-5 over the environment. PR-7 (the root directory) and PR-10 (the listener) need the host.
+namespace teos.settings
+
+/// One variable of the environment, as the bytes the system holds.
+pub struct Var {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// `ip` has 4 or 16 bytes; a mapped IPv4 address is its 4 bytes.
+pub struct Listen {
+    pub text: str
+    pub ip: Vec<u8>
+    pub port: u16
+}
+
+pub struct Settings {
+    pub root: Vec<u8>
+    pub listen: Listen
+    pub max_connections: u64
+    pub header_timeout_seconds: u64
+    pub body_timeout_seconds: u64
+    pub idle_timeout_seconds: u64
+    pub send_stall_timeout_seconds: u64
+    pub shutdown_grace_seconds: u64
+}
+
+/// The startup fails; `setting` is the name of the variable at fault.
+pub struct Refused {
+    pub setting: str
+    pub message: str
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn prefixed(a: [u8], prefix: [u8]) -> bool {
+    if a.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if a[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn copy_of(b: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..to { out.push(b[i]) }
+    out
+}
+
+/// Digits only; a number above u64 is its largest value.
+priv fn number(b: [u8]) -> u64 {
+    let value: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        let digit = (b[i] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return std.u64.MAX }
+        value = value * 10 + digit
+    }
+    value
+}
+
+/// Dotted decimal of exactly four numbers to 255 without leading zeros.
+priv fn ipv4(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let value: u64 = 0
+    let count: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            if count > 0 && value == 0 { return .None }
+            value = value * 10 + (c - '0').to_u64()
+            count += 1
+            if value > 255 { return .None }
+        } else if c == '.' && count > 0 && out.len() < 3 {
+            out.push(value.to_u8())
+            value = 0
+            count = 0
+        } else {
+            return .None
+        }
+    }
+    if count == 0 || out.len() != 3 { return .None }
+    out.push(value.to_u8())
+    .Some(out)
+}
+
+priv fn hex(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u64()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u64()) }
+    .None
+}
+
+/// Groups between colons, as bytes. An IPv4 tail is allowed when `tail` says the piece ends the address.
+priv fn groups(b: [u8], from: u64, to: u64, tail: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if from == to { return .Some(out) }
+    let start = from
+    loop (i: u64 = from) {
+        if i < to && b[i] != ':' { continue(i + 1) }
+        let dotted = false
+        for k in start..i {
+            if b[k] == '.' { dotted = true }
+        }
+        if dotted {
+            if !tail || i != to { return .None }
+            let .Some(four) = ipv4(copy_of(b, start, i)) else { return .None }
+            for k in 0..four.len() { out.push(four[k]) }
+        } else {
+            if i == start || i - start > 4 { return .None }
+            let value: u64 = 0
+            for k in start..i {
+                let .Some(h) = hex(b[k]) else { return .None }
+                value = value * 16 + h
+            }
+            out.push((value / 256).to_u8())
+            out.push((value % 256).to_u8())
+        }
+        if out.len() > 16 { return .None }
+        if i == to { break }
+        start = i + 1
+        continue(i + 1)
+    }
+    .Some(out)
+}
+
+/// RFC 4291 text of an IPv6 address: its 16 bytes.
+pub fn ipv6(text: [u8]) -> Option<Vec<u8>> {
+    let n = text.len()
+    let gap: u64 = n
+    let found = false
+    let i: u64 = 0
+    while i + 1 < n {
+        if text[i] == ':' && text[i + 1] == ':' {
+            gap = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        let .Some(all) = groups(text, 0, n, true) else { return .None }
+        if all.len() != 16 { return .None }
+        return .Some(all)
+    }
+    // A second `::` or `:::` leaves an empty group in the tail, which is refused.
+    let .Some(head) = groups(text, 0, gap, false) else { return .None }
+    let .Some(tail) = groups(text, gap + 2, n, true) else { return .None }
+    if head.len() + tail.len() > 14 { return .None }
+    let zeros = 16 - head.len() - tail.len()
+    let out: Vec<u8> = []
+    for k in 0..head.len() { out.push(head[k]) }
+    for k in 0..zeros { out.push(0) }
+    for k in 0..tail.len() { out.push(tail[k]) }
+    .Some(out)
+}
+
+priv fn unmapped(ip: Vec<u8>) -> Vec<u8> {
+    if ip.len() != 16 || ip[10] != 255 || ip[11] != 255 { return ip.clone() }
+    for i in 0..10 {
+        if ip[i] != 0 { return ip.clone() }
+    }
+    copy_of(ip, 12, 16)
+}
+
+/// The value of TEOS_LISTEN, `address:port`; .None when it is not of the type listen or the port is out of range.
+pub fn listen(value: [u8]) -> Option<Listen> {
+    if !teos.values.form_listen(value) { return .None }
+    let n = value.len()
+    let colon = n
+    while colon > 0 && value[colon - 1] != ':' { colon -= 1 }
+    if colon < 2 { return .None }
+    let port = number(copy_of(value, colon, n))
+    if port < teos.values.TEOS_LISTEN_MIN || port > teos.values.TEOS_LISTEN_MAX { return .None }
+    let ip = if value[0] == '[' {
+        if colon < 3 { return .None }
+        let .Some(six) = ipv6(copy_of(value, 1, colon - 2)) else { return .None }
+        unmapped(six)
+    } else {
+        let .Some(four) = ipv4(copy_of(value, 0, colon - 1)) else { return .None }
+        four
+    }
+    let text = std.text.from_utf8(copy_of(value, 0, n)) catch {
+        std.Malformed {} => return .None
+    }
+    .Some(Listen { text, ip, port: port.to_u16() })
+}
+
+/// The name as text for the log, a byte that is not UTF-8 replaced.
+pub fn shown(name: [u8]) -> str {
+    std.text.from_utf8_lossy(name)
+}
+
+priv fn refused(name: [u8], message: str) -> Refused {
+    Refused { setting: shown(name), message: message.clone() }
+}
+
+priv fn value_of(env: Vec<Var>, name: str) -> Option<Vec<u8>> {
+    for i in 0..env.len() {
+        if same(env[i].name, name) { return .Some(env[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn integer(env: Vec<Var>, name: str, fallback: u64) -> u64 fails { Refused } {
+    let .Some(value) = value_of(env, name) else { return fallback }
+    if !teos.values.form_integer(value) { fail refused(name, "not a decimal integer") }
+    let n = number(value)
+    if n < teos.values.setting_min(name) { fail refused(name, "below the minimum") }
+    if n > teos.values.setting_max(name) { fail refused(name, "above the maximum") }
+    n
+}
+
+priv fn defined(name: [u8]) -> bool {
+    for i in 0..teos.values.SETTING_NAMES.len() {
+        if same(name, teos.values.SETTING_NAMES[i]) { return true }
+    }
+    false
+}
+
+pub fn unknown(name: [u8]) -> bool {
+    prefixed(name, teos.values.FAMILY_PREFIX) && !defined(name) && !teos.values.ignored_name(name)
+}
+
+/// PR-5: the settings, or the variable to name.
+pub fn parse(env: Vec<Var>) -> Settings fails { Refused } {
+    let .Some(root) = value_of(env, "TEOS_ROOT") else { fail refused("TEOS_ROOT", "required") }
+    if !teos.values.form_directory(root) { fail refused("TEOS_ROOT", "not an absolute path") }
+    let listen_value = value_of(env, "TEOS_LISTEN") ?? std.bytes.of_str(teos.values.TEOS_LISTEN_DEFAULT)
+    let .Some(address) = listen(listen_value) else { fail refused("TEOS_LISTEN", "not address:port") }
+    Settings {
+        root,
+        listen: address,
+        max_connections: integer(env, "TEOS_MAX_CONNECTIONS", teos.values.TEOS_MAX_CONNECTIONS_DEFAULT)?,
+        header_timeout_seconds: integer(env, "TEOS_HEADER_TIMEOUT_SECONDS", teos.values.TEOS_HEADER_TIMEOUT_SECONDS_DEFAULT)?,
+        body_timeout_seconds: integer(env, "TEOS_BODY_TIMEOUT_SECONDS", teos.values.TEOS_BODY_TIMEOUT_SECONDS_DEFAULT)?,
+        idle_timeout_seconds: integer(env, "TEOS_IDLE_TIMEOUT_SECONDS", teos.values.TEOS_IDLE_TIMEOUT_SECONDS_DEFAULT)?,
+        send_stall_timeout_seconds: integer(env, "TEOS_SEND_STALL_TIMEOUT_SECONDS", teos.values.TEOS_SEND_STALL_TIMEOUT_SECONDS_DEFAULT)?,
+        shutdown_grace_seconds: integer(env, "TEOS_SHUTDOWN_GRACE_SECONDS", teos.values.TEOS_SHUTDOWN_GRACE_SECONDS_DEFAULT)?,
+    }
+}

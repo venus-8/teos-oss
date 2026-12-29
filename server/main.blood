@@ -1,0 +1,256 @@
+// Start (PR-15), then one thread that polls the listener, the signal descriptor, standard error
+// and every connection, and runs the deadlines; the stop (CN-17 to CN-20).
+namespace teos
+
+priv fn start_failed(mut log: Log, setting: str, message: str) -> u8 needs { Posix, std.sys.Clock } {
+    let name = if setting == "" { "null".clone() } else { json_text(setting) }
+    log.line("startup_failure", ",\"setting\":$name,\"message\":${json_text(message)}")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    provide { Posix, std.os.FdAtSys } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, Posix, std.os.FdAtSys } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" {
+        try {
+            std.sys.Stdio.write_out(c_path("teos $VERSION\n")[0..6 + VERSION.len()])?
+        } catch {
+            std.sys.IoError { .. } => { return 1 },
+        }
+        return 0
+    }
+    std.sys.Process.ignore_sigpipe()
+    let log = Log.open()
+    if args.len() != 0 { return start_failed(mut log, "", "the only argument is --version") }
+    let raw = std.os.environ_bytes()
+    let environment: Vec<teos.settings.Var> = []
+    for i in 0..raw.len() {
+        let entry = raw[i].view_of()
+        let at = loop (k: u64 = 0) {
+            if k >= entry.len() || entry[k] == 61 { break k }
+            continue(k + 1)
+        }
+        let name: Vec<u8> = []
+        let value: Vec<u8> = []
+        for k in 0..entry.len() {
+            if k < at { name.push(entry[k]) } else if k > at { value.push(entry[k]) }
+        }
+        environment.push(teos.settings.Var { name: name, value: value })
+    }
+    try {
+        let settings = teos.settings.parse(environment)?
+        for i in 0..environment.len() {
+            if teos.settings.unknown(environment[i].name) {
+                let name = json_text(teos.settings.shown(environment[i].name))
+                log.line("unknown_variable", ",\"variable\":$name")
+            }
+        }
+        let root = open_root(settings.root)?
+        let listen_fd = listener(settings.listen)?
+        serve(mut log, settings, root, listen_fd)
+    } catch {
+        teos.settings.Refused { setting, message } => start_failed(mut log, setting, message),
+    }
+}
+
+/// Accepts all that waits, in order; over the ceiling the answer is 503 at once (CN-14, CN-22).
+priv fn accept_all(mut conns: Vec<Conn>, mut log: Log, listen_fd: i32, cfg: Config) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    loop (turn: u64 = 0) {
+        if turn == 256 { break }
+        let sa: Vec<u8> = Vec.filled(28, 0u8)
+        let len: Vec<u32> = [28u32]
+        let fd: i32 = try {
+            Posix.accept4(listen_fd, mut sa.items.slice_mut(0, 28), mut len.items.slice_mut(0, 1), O_NONBLOCK | O_CLOEXEC)?
+        } catch {
+            std.os.Errno { code: _ } => { break },
+        }
+        let now = std.sys.Clock.now()
+        let open = loop (i: u64 = 0, n: u64 = 0) {
+            if i == conns.len() { break n }
+            let counted = conns[i].admitted && conns[i].state != LINGER && conns[i].state != DEAD
+            continue(i + 1, if counted { n + 1 } else { n })
+        }
+        let (address, port) = peer_of(sa)
+        let c = Conn.new(fd, address, port, open < cfg.max_connections, now, cfg)
+        if !c.admitted {
+            begin(mut c, Reply.of(503, "Retry-After: ${teos.values.RETRY_AFTER}\r\n", true), now, cfg, false, true, false, false)
+            c.advance(mut log, now, cfg, false)
+        }
+        conns.push(move c)
+        continue(turn + 1)
+    }
+}
+
+/// What one connection does after a poll: read, advance, and its deadline.
+priv fn turn(mut c: Conn, mut log: Log, got: i16, now: u64, cfg: Config, stopping: bool) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    if c.state == DEAD { return }
+    // CN-7/8/9 and CN-21: the final byte or FIN may have arrived after poll.
+    if c.deadline <= now && c.state == LINGER {
+        c.kill()
+        return
+    }
+    let input_due = c.deadline <= now
+    let readable = input_due || (got & (POLLIN | POLLHUP)) != 0
+    // At expiry try once more, even below the socket's POLLOUT threshold.
+    let write_due = c.stall_at <= now || c.probe_at <= now
+    if got != 0 || input_due || write_due || (c.state == SCANNING && !c.continuing()) {
+        let alive = if readable { c.fill(cfg) } else { true }
+        if !alive || (got & POLLERR) != 0 {
+            if c.state == SENDING { c.cut(mut log, "client_closed", now) } else { c.kill() }
+        } else if c.state == LINGER {
+            if c.eof { c.kill() }
+        } else {
+            c.advance(mut log, now, cfg, stopping)
+            // Chunk framing can put the last byte beyond INPUT_MAX. Each
+            // nonempty batch advances the bounded body reader, EAGAIN ends it.
+            while c.state == BODY && c.deadline <= now {
+                if !c.fill(cfg) { c.kill(); break }
+                if !c.eof && c.input.len() == 0 { break }
+                c.advance(mut log, now, cfg, stopping)
+            }
+        }
+    }
+    if c.state != DEAD && c.deadline <= now { c.expire(mut log, now, cfg, stopping) }
+    if c.state != DEAD && c.stall_at <= now {
+        if c.state == SENDING { c.cut(mut log, "send_stall", now) } else { c.kill() }
+    }
+}
+
+pub fn serve(mut log: Log, settings: teos.settings.Settings, root: i32, listen_fd: i32) -> u8 needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    let second: u64 = 1000000000
+    let cfg = Config {
+        root: root
+        max_connections: settings.max_connections
+        header_ns: settings.header_timeout_seconds * second
+        body_ns: settings.body_timeout_seconds * second
+        idle_ns: settings.idle_timeout_seconds * second
+        stall_ns: settings.send_stall_timeout_seconds * second
+        grace_ns: settings.shutdown_grace_seconds * second
+    }
+    raise_descriptor_limit()
+    let signals: i32 = try {
+        signal_descriptor()?
+    } catch {
+        std.os.Errno { code } => { return start_failed(mut log, "", "cannot watch signals, errno $code") },
+    }
+    log.line("listening", ",\"address\":${json_text(settings.listen.text)},\"version\":\"$VERSION\"")
+
+    let conns: Vec<Conn> = []
+    let stopping = false
+    let signal_name = "".clone()
+    let grace_end: u64 = 0
+    let settled_end: u64 = 0
+    let accept_again: u64 = 0
+
+    loop () {
+        let now = std.sys.Clock.now()
+        if stopping {
+            let owed = loop (i: u64 = 0) {
+                if i == conns.len() { break false }
+                if conns[i].state == SCANNING || conns[i].state == BODY || conns[i].state == SENDING { break true }
+                continue(i + 1)
+            }
+            if owed && now >= grace_end {
+                for c in mut conns {
+                    if c.state == SENDING { c.cut(mut log, "shutdown", now) } else if c.state == SCANNING || c.state == BODY { c.kill() }
+                }
+                continue()
+            }
+            if !owed && settled_end == 0 {
+                settled_end = now + teos.values.TIMING_TOLERANCE_SECONDS * second
+                log.line("shutdown", ",\"signal\":\"$signal_name\"")
+            }
+            if !owed && (conns.len() == 0 || now >= settled_end) { break }
+        }
+
+        let fds: Vec<PollFd> = []
+        fds.push(PollFd { fd: signals, events: POLLIN, revents: 0 })
+        let listening = !stopping && now >= accept_again
+        fds.push(PollFd { fd: if listening { listen_fd } else { -1 }, events: POLLIN, revents: 0 })
+        fds.push(PollFd { fd: if log.waiting() { log.fd } else { -1 }, events: POLLOUT, revents: 0 })
+        let wake = now + 60 * second
+        if stopping && grace_end > now && grace_end < wake { wake = grace_end }
+        if settled_end > now && settled_end < wake { wake = settled_end }
+        if !listening && !stopping && accept_again < wake { wake = accept_again }
+        for i in 0..conns.len() {
+            if conns[i].state == SCANNING && !conns[i].continuing() { wake = now }
+            let events: i16 = if conns[i].state == SENDING || conns[i].continuing() {
+                if conns[i].eof || conns[i].input.len() >= INPUT_MAX { POLLOUT } else { POLLOUT | POLLIN }
+            } else {
+                POLLIN
+            }
+            fds.push(PollFd { fd: conns[i].fd, events: events, revents: 0 })
+            if conns[i].deadline < wake { wake = conns[i].deadline }
+            if conns[i].stall_at < wake { wake = conns[i].stall_at }
+            if conns[i].probe_at < wake { wake = conns[i].probe_at }
+        }
+        let wait_ms = if wake <= now { 0 } else { (wake - now + 999999) / 1000000 }
+        let count = fds.len()
+        try {
+            let _ = Posix.poll(mut fds.items.slice_mut(0, count), count, wait_ms.to_i32())?
+        } catch {
+            std.os.Errno { code: _ } => { continue() },
+        }
+        let after = std.sys.Clock.now()
+        if fds[2].revents != 0 { log.flush() }
+
+        if fds[0].revents != 0 {
+            let info: Vec<u8> = Vec.filled(128, 0u8)
+            let got: i64 = try {
+                Posix.read(signals, mut info.items.slice_mut(0, 128))?
+            } catch {
+                std.os.Errno { code: _ } => 0,
+            }
+            if got > 0 && !stopping {
+                stopping = true
+                signal_name = if info[0] == 2 { "SIGINT".clone() } else { "SIGTERM".clone() }
+                grace_end = after + cfg.grace_ns
+                close_quietly(listen_fd)
+                // Snapshot readable heads before answering any of them (CN-18).
+                for i in 0..conns.len() {
+                    conns[i].stop_after_reply(grace_end)
+                    if conns[i].state == READING && (fds[i + 3].revents & POLLIN) != 0 {
+                        let _ = conns[i].fill(cfg)
+                    }
+                }
+            }
+        }
+
+        for i in 0..conns.len() {
+            let at = std.sys.Clock.now()
+            if stopping && at >= grace_end && conns[i].state != LINGER {
+                if conns[i].state == SENDING {
+                    conns[i].cut(mut log, "shutdown", at)
+                } else if conns[i].state != DEAD {
+                    conns[i].kill()
+                }
+            } else if stopping && conns[i].state == READING {
+                conns[i].advance(mut log, at, cfg, true)
+                if conns[i].state == READING { conns[i].kill() }
+            } else {
+                turn(mut conns[i], mut log, fds[i + 3].revents, at, cfg, stopping)
+            }
+        }
+        if !stopping && fds[1].revents != 0 {
+            let before = conns.len()
+            accept_all(mut conns, mut log, listen_fd, cfg)
+            // Nothing accepted although readable: out of descriptors, so wait a moment.
+            if conns.len() == before { accept_again = std.sys.Clock.now() + second / 10 }
+        }
+
+        let keep: Vec<Conn> = []
+        for c in move conns {
+            if c.state != DEAD { keep.push(move c) }
+        }
+        conns = keep
+        continue()
+    }
+
+    for c in mut conns { c.kill() }
+    // LG-9: make one last nonblocking attempt. Exit never waits for space.
+    log.flush()
+    0
+}

@@ -1,0 +1,609 @@
+namespace teos.wire
+
+// Head of a request from bytes: HT-1 checks 1 to 7 without the file tree
+// (HT-4, HT-7, HT-2, HT-8, HT-10, HT-13, HT-21), HT-36, HT-12. Pure.
+// PA-4 (check 7) is not here: it belongs to whoever resolves the path.
+
+/// Limits of HT-7: request_head_bytes and target_bytes.
+@derive(Copy)
+pub struct HeadLimits {
+    head_bytes: u64
+    target_bytes: u64
+}
+
+/// body.length_from, the output of HT-10.
+@derive(Copy, Eq)
+pub enum BodyFrom {
+    NoBody
+    ContentLength
+    Chunked
+}
+
+/// The output of HT-23.
+@derive(Copy, Eq)
+pub enum Continue {
+    No
+    Optional
+    Required
+}
+
+/// name is in lower case; value has no spaces or tabs at its ends and may hold bytes above ASCII.
+pub struct RequestHeader {
+    name: str
+    value: Vec<u8>
+}
+
+/// A head that arrived whole and matches the grammar.
+pub struct Head {
+    consumed: u64
+    method: str
+    target: str
+    version: str
+    /// The path of HT-21; None for the target *. Set when no check refused.
+    path: Option<str>
+    /// Set when the head passed HT-10.
+    body_from: BodyFrom
+    /// Value of Content-Length, saturated at u64 MAX.
+    length: u64
+    headers: Vec<RequestHeader>
+}
+
+pub struct HeadRefusal {
+    status: u64
+    /// true: connection close; false: the refusal itself keeps the connection (CN-1 and HT-18 still apply).
+    close: bool
+    /// The 405 of HT-13 (shape method_refused).
+    method_refused: bool
+    /// request.line of LG-6; method and target are empty when false.
+    request_line: bool
+    method: str
+    target: str
+    /// Present when the head arrived whole and valid and a check after HT-7 refused.
+    head: Option<Head>
+}
+
+pub enum HeadStep {
+    More
+    Complete { head: Head }
+    Refused { refusal: HeadRefusal }
+}
+
+/// Reader of one head. After Complete or Refused it is spent: take a new one for the next request.
+pub struct HeadReader {
+    at: u64
+    line_start: u64
+    lines: u64
+    spaces: u64
+    target_len: u64
+    cr: bool
+    method: str
+    target: str
+    version: str
+    headers: Vec<RequestHeader>
+}
+
+pub fn HeadReader.new() -> HeadReader {
+    HeadReader { at: 0, line_start: 0, lines: 0, spaces: 0, target_len: 0, cr: false, method: "", target: "", version: "", headers: [] }
+}
+
+/// buf is every byte of the connection received so far from the first byte of this head; it only grows
+/// between calls. Each byte is judged once, in order, so the first byte that refuses decides.
+pub fn HeadReader.feed(mut r: HeadReader, buf: [u8], limits: HeadLimits) -> HeadStep {
+    while r.at < buf.len() {
+        let c: u8 = buf[r.at]
+        r.at += 1
+        if c == '\n' {
+            // a line that ends with LF alone matches no grammar
+            if r.at < r.line_start + 2 || buf[r.at - 2] != '\r' {
+                return hd_broken(mut r)
+            }
+            let from: u64 = r.line_start
+            let to: u64 = r.at - 2
+            r.line_start = r.at
+            r.cr = false
+            if from == to {
+                if r.lines > 0 {
+                    if r.at > limits.head_bytes {
+                        return hd_early(mut r, 431)
+                    }
+                    return hd_complete(mut r)
+                }
+            } else if r.lines == 0 {
+                if !hd_request_line(mut r, buf[from..to]) {
+                    return hd_broken(mut r)
+                }
+                r.lines = 1
+            } else {
+                if !hd_header_line(mut r, buf[from..to]) {
+                    return hd_broken(mut r)
+                }
+                r.lines += 1
+            }
+        } else if r.lines == 0 {
+            // head.target_bytes: a CR counts only once the next byte shows it ends no line
+            if r.cr {
+                if r.spaces == 1 {
+                    r.target_len += 1
+                }
+                r.cr = false
+            }
+            if c == '\r' {
+                r.cr = true
+            } else if c == ' ' {
+                r.spaces += 1
+            } else if r.spaces == 1 {
+                r.target_len += 1
+            }
+            if r.target_len > limits.target_bytes {
+                return hd_early(mut r, 414)
+            }
+        }
+        if r.at > limits.head_bytes {
+            return hd_early(mut r, 431)
+        }
+    }
+    .More
+}
+
+/// request.line so far (LG-6), for a head that is refused by time or cut off.
+pub fn HeadReader.has_request_line(r: HeadReader) -> bool {
+    r.lines > 0
+}
+
+pub fn HeadReader.request_method(r: HeadReader) -> str {
+    r.method.clone()
+}
+
+pub fn HeadReader.request_target(r: HeadReader) -> str {
+    r.target.clone()
+}
+
+/// host.count and the like. name in lower case.
+pub fn Head.count(h: Head, name: str) -> u64 {
+    let n: u64 = 0
+    for x in h.headers {
+        if x.name == name {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Value of the first header of this name (lower case).
+pub fn Head.value(h: Head, name: str) -> Option<Vec<u8>> {
+    for x in h.headers {
+        if x.name == name {
+            return .Some(x.value.clone())
+        }
+    }
+    .None
+}
+
+/// The values of all headers of this name joined with a comma; empty when there is none.
+pub fn Head.joined(h: Head, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first: bool = true
+    for x in h.headers {
+        if x.name == name {
+            if !first {
+                out.push(',')
+            }
+            first = false
+            for b in x.value {
+                out.push(b)
+            }
+        }
+    }
+    out
+}
+
+/// list_members over all headers of this name: trimmed, empty ones left out, a comma between a double
+/// quote and the next one is no separator.
+pub fn Head.members(h: Head, name: str) -> Vec<Vec<u8>> {
+    let text: Vec<u8> = h.joined(name)
+    let out: Vec<Vec<u8>> = []
+    let member: Vec<u8> = []
+    let quoted: bool = false
+    let i: u64 = 0
+    // the last double quote without a next one stands for itself
+    let quotes: u64 = 0
+    for b in text {
+        if b == '"' {
+            quotes += 1
+        }
+    }
+    let paired: u64 = quotes - quotes % 2
+    let seen: u64 = 0
+    while i < text.len() {
+        let c: u8 = text[i]
+        if c == '"' && seen < paired {
+            seen += 1
+            quoted = !quoted
+        }
+        if c == ',' && !quoted {
+            hd_add_member(mut out, member)
+            member.clear()
+        } else {
+            member.push(c)
+        }
+        i += 1
+    }
+    hd_add_member(mut out, member)
+    out
+}
+
+/// The row asked of CN-1.
+pub fn Head.asks_close(h: Head) -> bool {
+    hd_has_member(h, "connection", "close")
+}
+
+/// HT-23. body_needed is false also for a body that HT-15 refuses; body_arrived is body.arrived.
+pub fn Head.continue_for(h: Head, body_needed: bool, body_arrived: bool) -> Continue {
+    if !hd_has_member(h, "expect", "100-continue") || h.version == "HTTP/1.0" || !body_needed {
+        .No
+    } else if body_arrived {
+        .Optional
+    } else {
+        .Required
+    }
+}
+
+priv fn hd_has_member(h: Head, name: str, lower: str) -> bool {
+    let members: Vec<Vec<u8>> = h.members(name)
+    for m in members {
+        if hd_same_ci(m.view_of(), lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hd_add_member(mut out: Vec<Vec<u8>>, member: Vec<u8>) {
+    let from: u64 = 0
+    let to: u64 = member.len()
+    while from < to && hd_ows(member[from]) {
+        from += 1
+    }
+    while to > from && hd_ows(member[to - 1]) {
+        to -= 1
+    }
+    if from < to {
+        let m: Vec<u8> = []
+        for i in from..to {
+            m.push(member[i])
+        }
+        out.push(move m)
+    }
+}
+
+priv fn hd_refusal(r: HeadReader, status: u64, close: bool) -> HeadRefusal {
+    HeadRefusal {
+        status,
+        close,
+        method_refused: false,
+        request_line: r.lines > 0,
+        method: r.method.clone(),
+        target: r.target.clone(),
+        head: .None,
+    }
+}
+
+priv fn hd_early(mut r: HeadReader, status: u64) -> HeadStep {
+    .Refused(hd_refusal(r, status, true))
+}
+
+/// HT-36: a broken head may always be answered 400, also when it is too large as well.
+priv fn hd_broken(mut r: HeadReader) -> HeadStep {
+    hd_early(mut r, 400)
+}
+
+priv fn hd_refuse_whole(r: HeadReader, move head: Head, status: u64, close: bool) -> HeadStep {
+    let refusal: HeadRefusal = hd_refusal(r, status, close)
+    refusal.method_refused = status == 405
+    refusal.head = .Some(move head)
+    .Refused(move refusal)
+}
+
+priv fn hd_complete(mut r: HeadReader) -> HeadStep {
+    let head: Head = Head {
+        consumed: r.at,
+        method: r.method.clone(),
+        target: r.target.clone(),
+        version: r.version.clone(),
+        path: .None,
+        body_from: .NoBody,
+        length: 0,
+        headers: std.mem.take(mut r.headers),
+    }
+    // HT-2
+    if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" {
+        return hd_refuse_whole(r, move head, 505, true)
+    }
+    let old: bool = head.version == "HTTP/1.0"
+    // HT-8
+    let hosts: u64 = head.count("host")
+    if hosts > 1 || (hosts == 0 && !old) {
+        return hd_refuse_whole(r, move head, 400, true)
+    }
+    if hosts == 1 {
+        let host: Vec<u8> = head.value("host") ?? []
+        if !hd_host_ok(host.view_of()) {
+            return hd_refuse_whole(r, move head, 400, true)
+        }
+    }
+    // HT-10
+    let lengths: u64 = head.count("content-length")
+    let codings: u64 = head.count("transfer-encoding")
+    if (lengths > 0 && codings > 0) || lengths > 1 || codings > 1 {
+        return hd_refuse_whole(r, move head, 400, true)
+    }
+    if lengths == 1 {
+        let digits: Vec<u8> = head.value("content-length") ?? []
+        if digits.len() == 0 {
+            return hd_refuse_whole(r, move head, 400, true)
+        }
+        let n: u64 = 0
+        for d in digits {
+            if !hd_digit(d) {
+                return hd_refuse_whole(r, move head, 400, true)
+            }
+            // HT-12: saturate, never wrap
+            let v: u64 = (d - '0').to_u64()
+            if n > (std.u64.MAX - v) / 10 {
+                n = std.u64.MAX
+            } else {
+                n = n * 10 + v
+            }
+        }
+        head.body_from = .ContentLength
+        head.length = n
+    }
+    if codings == 1 {
+        let coding: Vec<u8> = head.value("transfer-encoding") ?? []
+        if old || !hd_same_ci(coding.view_of(), "chunked") {
+            return hd_refuse_whole(r, move head, 400, true)
+        }
+        head.body_from = .Chunked
+    }
+    // HT-13
+    if head.method != "OPTIONS" && head.method != "GET" && head.method != "HEAD" && head.method != "PROPFIND" {
+        return hd_refuse_whole(r, move head, 405, false)
+    }
+    // HT-21
+    if !(head.method == "OPTIONS" && head.target == "*") {
+        let raw: Vec<u8> = std.bytes.of_str(head.target)
+        let span: Option<(u64, u64)> = hd_path(raw.view_of())
+        let .Some(p) = span else {
+            return hd_refuse_whole(r, move head, 400, false)
+        }
+        if p.0 == p.1 {
+            head.path = .Some("/")
+        } else {
+            head.path = .Some(hd_text(raw.view_of()[p.0..p.1]))
+        }
+    }
+    .Complete(move head)
+}
+
+/// Bytes already checked to be ASCII.
+priv fn hd_text(s: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(s)
+    b.to_str() ?? ""
+}
+
+/// request_line
+priv fn hd_request_line(mut r: HeadReader, line: [u8]) -> bool {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n && hd_tchar(line[i]) {
+        i += 1
+    }
+    if i == 0 || i >= n || line[i] != ' ' {
+        return false
+    }
+    let method_end: u64 = i
+    i += 1
+    let target_start: u64 = i
+    while i < n && line[i] >= 0x21 && line[i] <= 0x7e {
+        i += 1
+    }
+    if i == target_start || i >= n || line[i] != ' ' {
+        return false
+    }
+    let target_end: u64 = i
+    i += 1
+    if n - i != 8 {
+        return false
+    }
+    if line[i] != 'H' || line[i + 1] != 'T' || line[i + 2] != 'T' || line[i + 3] != 'P' || line[i + 4] != '/' {
+        return false
+    }
+    if !hd_digit(line[i + 5]) || line[i + 6] != '.' || !hd_digit(line[i + 7]) {
+        return false
+    }
+    r.method = hd_text(line[0..method_end])
+    r.target = hd_text(line[target_start..target_end])
+    r.version = hd_text(line[i..n])
+    true
+}
+
+/// header_line
+priv fn hd_header_line(mut r: HeadReader, line: [u8]) -> bool {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    while i < n && hd_tchar(line[i]) {
+        name.push_byte(hd_lower(line[i]))
+        i += 1
+    }
+    if i == 0 || i >= n || line[i] != ':' {
+        return false
+    }
+    i += 1
+    for k in i..n {
+        if !hd_field_byte(line[k]) {
+            return false
+        }
+    }
+    let from: u64 = i
+    let to: u64 = n
+    while from < to && hd_ows(line[from]) {
+        from += 1
+    }
+    while to > from && hd_ows(line[to - 1]) {
+        to -= 1
+    }
+    let value: Vec<u8> = []
+    for k in from..to {
+        value.push(line[k])
+    }
+    r.headers.push(RequestHeader { name: name.to_str() ?? "", value: move value })
+    true
+}
+
+/// origin_form and absolute_form: the span of the part path, empty when absolute_form has none.
+priv fn hd_path(t: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = t.len()
+    for i in 0..n {
+        if t[i] == '#' {
+            return .None
+        }
+    }
+    let at: u64 = 0
+    if n == 0 {
+        return .None
+    }
+    if t[0] != '/' {
+        if n < 7 || !hd_same_ci(t[0..7], "http://") {
+            return .None
+        }
+        at = 7
+        while at < n && t[at] != '/' && t[at] != '?' {
+            at += 1
+        }
+        // a host that is not empty, then an optional port
+        if at == 7 || t[7] == ':' || !hd_host_ok(t[7..at]) {
+            return .None
+        }
+    }
+    let end: u64 = at
+    while end < n && t[end] != '?' {
+        end += 1
+    }
+    .Some((at, end))
+}
+
+/// The grammar host: uri-host with an optional port.
+priv fn hd_host_ok(h: [u8]) -> bool {
+    let n: u64 = h.len()
+    let i: u64 = 0
+    if n > 0 && h[0] == '[' {
+        let close: u64 = 1
+        while close < n && h[close] != ']' {
+            close += 1
+        }
+        if close >= n || !hd_literal_ok(h[1..close]) {
+            return false
+        }
+        i = close + 1
+    } else {
+        while i < n && h[i] != ':' {
+            if h[i] == '%' {
+                if n - i < 3 || !hd_hex(h[i + 1]) || !hd_hex(h[i + 2]) {
+                    return false
+                }
+                i += 3
+            } else if hd_reg_char(h[i]) {
+                i += 1
+            } else {
+                return false
+            }
+        }
+    }
+    if i == n {
+        return true
+    }
+    if h[i] != ':' {
+        return false
+    }
+    for k in (i + 1)..n {
+        if !hd_digit(h[k]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Inside brackets: IPv6address of RFC 4291, or IPvFuture.
+priv fn hd_literal_ok(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n > 0 && (s[0] == 'v' || s[0] == 'V') {
+        let i: u64 = 1
+        while i < n && hd_hex(s[i]) {
+            i += 1
+        }
+        if i == 1 || i >= n || s[i] != '.' || i + 1 >= n {
+            return false
+        }
+        for k in (i + 1)..n {
+            if !hd_reg_char(s[k]) && s[k] != ':' {
+                return false
+            }
+        }
+        return true
+    }
+    teos.settings.ipv6(s) is .Some
+}
+
+priv fn hd_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn hd_hex(c: u8) -> bool {
+    hd_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn hd_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn hd_ows(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// token character (RFC 9110 section 5.6.2)
+priv fn hd_tchar(c: u8) -> bool {
+    hd_alpha(c) || hd_digit(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~' || c == '-'
+}
+
+/// unreserved and sub-delims
+priv fn hd_reg_char(c: u8) -> bool {
+    hd_alpha(c) || hd_digit(c) || c == '.' || c == '_' || c == '~' || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == '-'
+}
+
+/// HTAB, SP, VCHAR and obs-text: what a header value or a quoted pair may hold.
+priv fn hd_field_byte(c: u8) -> bool {
+    c == '\t' || (c >= 0x20 && c != 0x7f)
+}
+
+priv fn hd_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// s equals the lower-case ASCII text without letter case.
+priv fn hd_same_ci(s: [u8], lower: str) -> bool {
+    if s.len() != lower.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if hd_lower(s[i]) != lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
