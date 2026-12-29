@@ -1,0 +1,56 @@
+// Every C call of the server, and nothing else. Listed in UNSAFE.md.
+// Linux only; the byte layouts used (pollfd, statx, sockaddr, signalfd_siginfo) are the same on amd64 and arm64.
+namespace teos
+
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    fd: i32
+    events: i16
+    revents: i16
+}
+
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+
+pub const EINTR: i32 = 4
+pub const EAGAIN: i32 = 11
+pub const EACCES: i32 = 13
+pub const ENOENT: i32 = 2
+pub const ENOTDIR: i32 = 20
+pub const ENAMETOOLONG: i32 = 36
+pub const ELOOP: i32 = 40
+pub const EPERM: i32 = 1
+
+pub const O_RDONLY: i32 = 0
+pub const O_NONBLOCK: i32 = 2048
+pub const O_CLOEXEC: i32 = 524288
+pub const O_PATH: i32 = 2097152
+pub const AT_FDCWD: i32 = -100
+pub const MSG_NOSIGNAL: i32 = 16384
+pub const MSG_MORE: i32 = 32768
+
+pub extern service Posix {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn setsockopt(fd: i32, level: i32, name: i32, value: [u8]) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn bind(fd: i32, addr: [u8]) -> i32 fails { std.os.Errno } = "bind";
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn accept4(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32], flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn poll(@ptr mut fds: [PollFd], n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn openat(dirfd: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat";
+    fn statx(dirfd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx";
+    fn faccessat(dirfd: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn sendfile(out_fd: i32, in_fd: i32, @ptr mut offset: [i64], count: u64) -> i64 fails { std.os.Errno } = "sendfile";
+    fn sigprocmask(how: i32, @ptr set: [u8], @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigprocmask";
+    fn signalfd(fd: i32, @ptr mask: [u8], flags: i32) -> i32 fails { std.os.Errno } = "signalfd";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn getrlimit(resource: i32, @ptr mut lim: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn setrlimit(resource: i32, @ptr lim: [u64]) -> i32 fails { std.os.Errno } = "setrlimit";
+}

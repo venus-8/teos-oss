@@ -1,0 +1,73 @@
+namespace teos.listing
+
+priv fn entry(kind: ResourceKind, is_root: bool, name: str) -> ListingEntry {
+    ListingEntry {
+        href: "/h", kind, is_root, name: name.clone(), size: 100, last_modified: "M", content_type: "t/x", etag: "\"e\"",
+    }
+}
+
+/// The response elements for one resource, for the request body.
+priv fn response(body: str, e: ListingEntry) -> str fails { teos.propfind.PropfindRefused, std.Malformed } {
+    let plan = listing_plan(teos.propfind.read_propfind(std.bytes.of_str(body), 64)?)
+    let out = std.bytes.Bytes.new()
+    listing_entry(plan, e, mut out)
+    out.to_str()?
+}
+
+const OK_END: str = "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+const NO_END: str = "</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>"
+
+test "allprop of a file and of the root" {
+    assert response("", entry(.File, false, "a b "))? == "<D:response><D:href>/h</D:href><D:propstat><D:prop><D:displayname>a b </D:displayname><D:resourcetype/><D:getlastmodified>M</D:getlastmodified><D:getcontentlength>100</D:getcontentlength><D:getcontenttype>t/x</D:getcontenttype><D:getetag>\"e\"</D:getetag>$OK_END</D:response>"
+    assert response("", entry(.Directory, true, ""))? == "<D:response><D:href>/h</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getlastmodified>M</D:getlastmodified>$OK_END</D:response>"
+}
+
+test "names are escaped" {
+    assert response("<propfind xmlns=\"DAV:\"><prop><displayname/></prop></propfind>", entry(.File, false, "a&<]]>\r"))?.contains("<D:displayname>a&amp;&lt;]]&gt;&#13;</D:displayname>")
+}
+
+test "propname has no 404 and no values" {
+    assert response("<propfind xmlns=\"DAV:\"><propname/></propfind>", entry(.Directory, false, "d"))? == "<D:response><D:href>/h</D:href><D:propstat><D:prop><D:displayname/><D:resourcetype/><D:getlastmodified/>$OK_END</D:response>"
+}
+
+test "a prop that names nothing keeps an empty 200" {
+    assert response("<propfind xmlns=\"DAV:\"><prop/></propfind>", entry(.File, false, "f"))? == "<D:response><D:href>/h</D:href><D:propstat><D:prop>$OK_END</D:response>"
+}
+
+test "missing and unknown properties are 404 only" {
+    let body = "<propfind xmlns=\"DAV:\" xmlns:x=\"urn:x\"><prop><getetag/><x:a/><x:b/><c xmlns=\"\"/><xml:d/><e/></prop></propfind>"
+    assert response(body, entry(.Directory, false, "d"))? == "<D:response><D:href>/h</D:href><D:propstat><D:prop><D:getetag/><n0:a/><n0:b/><c/><xml:d/><D:e/>$NO_END</D:response>"
+}
+
+test "a namespace is declared once, on the root" {
+    let q = teos.propfind.read_propfind(b"<propfind xmlns=\"DAV:\"><prop><a xmlns=\"u&amp;&quot;&#9;\"/><b xmlns=\"u&amp;&quot;&#9;\"/></prop></propfind>", 64)?
+    assert listing_plan(q).declarations == " xmlns:n0=\"u&amp;&quot;&#9;\""
+}
+
+test "allprop with include" {
+    let got = response("<propfind xmlns=\"DAV:\"><allprop/><include><displayname/><creationdate/></include></propfind>", entry(.File, false, "f"))?
+    assert got.contains("<D:displayname>f</D:displayname>")
+    assert got.contains("<D:creationdate/>$NO_END")
+}
+
+test "the document and depth_refused are well-formed" {
+    let plan = listing_plan(teos.propfind.read_propfind(b"", 64)?)
+    let out = std.bytes.Bytes.new()
+    listing_begin(plan, mut out)
+    listing_entry(plan, entry(.File, false, "f"), mut out)
+    listing_end(mut out)
+    assert teos.xml.parse_xml(out.view_of())?.levels == 5
+    assert teos.xml.parse_xml(depth_refused_document())?.levels == 2
+}
+
+test "fifty thousand entries" {
+    let plan = listing_plan(teos.propfind.read_propfind(b"", 64)?)
+    let out = std.bytes.Bytes.new()
+    listing_begin(plan, mut out)
+    let e = entry(.File, false, "f")
+    for _i in 0..50000 {
+        listing_entry(plan, e, mut out)
+    }
+    listing_end(mut out)
+    assert out.len() > 10000000
+}

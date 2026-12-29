@@ -1,0 +1,161 @@
+// PA-1, PA-4, PF-15, PF-16 and entry.name_served. Input is bytes; a decoded name is str.
+namespace teos.paths
+
+/// PA-4: the answer is 400.
+@derive(Copy)
+pub struct BadPath {}
+
+/// PA-1: segments before decoding.
+pub struct Split {
+    pub segments: Vec<Vec<u8>>
+    pub slash: bool
+}
+
+/// The decoded names from the root on; `/` has none.
+pub struct Path {
+    pub names: Vec<str>
+    pub slash: bool
+}
+
+pub fn split(path: [u8]) -> Split {
+    let n = path.len()
+    let segments: Vec<Vec<u8>> = []
+    if n == 0 || (n == 1 && path[0] == '/') { return Split { segments, slash: false } }
+    let start: u64 = if path[0] == '/' { 1 } else { 0 }
+    let slash = path[n - 1] == '/'
+    let end = if slash { n - 1 } else { n }
+    let cur: Vec<u8> = []
+    let i = start
+    while i < end {
+        if path[i] == '/' {
+            segments.push(std.mem.take(mut cur))
+        } else {
+            cur.push(path[i])
+        }
+        i += 1
+    }
+    segments.push(move cur)
+    Split { segments, slash }
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// U+0000-001F, U+007F, `/`, U+FFFE, U+FFFF in bytes that are UTF-8.
+priv fn forbidden(b: [u8]) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        let c = b[i]
+        if c < 32 || c == 127 || c == '/' { return true }
+        if c == 239 && i + 2 < n && b[i + 1] == 191 && (b[i + 2] == 190 || b[i + 2] == 191) { return true }
+    }
+    false
+}
+
+/// The rows of PA-4 after percent decoding: the name, or BadPath.
+priv fn checked_name(bytes: Vec<u8>) -> str fails { BadPath } {
+    let n = bytes.len()
+    if n == 0 { fail BadPath {} }
+    if bytes[0] == '.' && (n == 1 || (n == 2 && bytes[1] == '.')) { fail BadPath {} }
+    let bad = forbidden(bytes)
+    let text = std.text.from_utf8(bytes) catch {
+        _ => fail BadPath {}
+    }
+    if bad { fail BadPath {} }
+    text
+}
+
+/// PA-4 for one raw segment: percent decoding once, then the checks.
+pub fn decode_segment(raw: [u8]) -> str fails { BadPath } {
+    let n = raw.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '%' {
+            if n - i < 3 { fail BadPath {} }
+            let .Some(high) = hex_value(raw[i + 1]) else { fail BadPath {} }
+            let .Some(low) = hex_value(raw[i + 2]) else { fail BadPath {} }
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(raw[i])
+            i += 1
+        }
+    }
+    checked_name(out)?
+}
+
+/// PA-1 and PA-4 over the path of a target.
+pub fn parse(path: [u8]) -> Path fails { BadPath } {
+    let parts = split(path)
+    let names: Vec<str> = []
+    for i in 0..parts.segments.len() {
+        names.push(decode_segment(parts.segments[i])?)
+    }
+    Path { names, slash: parts.slash }
+}
+
+/// entry.name_served: the name as a segment reaches the row valid of PA-4.
+pub fn name_served(name: [u8]) -> bool {
+    let copy: Vec<u8> = []
+    for i in 0..name.len() { copy.push(name[i]) }
+    let _text = checked_name(copy) catch {
+        BadPath {} => return false
+    }
+    true
+}
+
+priv fn unreserved(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '~' || c == '-'
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn encode_into(mut out: std.bytes.Bytes, name: [u8]) {
+    for i in 0..name.len() {
+        let c = name[i]
+        if unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c / 16))
+            out.push_byte(hex_digit(c % 16))
+        }
+    }
+}
+
+/// PF-16: the address of a resource from its names.
+pub fn href(names: Vec<str>, directory: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('/')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte('/') }
+        encode_into(mut out, names[i])
+    }
+    if directory && names.len() > 0 { out.push_byte('/') }
+    // Only ASCII was pushed.
+    out.to_str() ?? ""
+}
+
+/// PF-15: order of the bytes; a shorter prefix first.
+pub fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+/// PF-15 for the names of the children.
+pub fn sort_names(mut names: Vec<str>) {
+    names.sort_by { a, b => compare_bytes(a, b) }
+}

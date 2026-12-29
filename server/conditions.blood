@@ -1,0 +1,54 @@
+// GE-15, GE-16, GE-18. For GET and HEAD, before the range.
+namespace teos.conditions
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Passed
+    NotModified
+    PreconditionFailed
+}
+
+/// .None stands for a header that is absent; a date is .None also when GE-16 ignores it.
+@derive(Copy)
+pub struct Conditions {
+    pub if_match: Option<bool>
+    pub if_none_match: Option<bool>
+    pub if_unmodified_since: Option<i64>
+    pub if_modified_since: Option<i64>
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// GE-15: whether Range applies. `count` headers If-Range; `value` is read when there is one.
+pub fn range_applies(count: u64, value: [u8], etag: [u8], last_modified: [u8]) -> bool {
+    if count == 0 { return true }
+    if count > 1 { return false }
+    same(value, etag) || same(value, last_modified)
+}
+
+/// GE-16 for If-Modified-Since and If-Unmodified-Since.
+pub fn condition_date(count: u64, value: [u8], now: i64) -> Option<i64> {
+    if count != 1 { return .None }
+    teos.dates.parse(value, now)
+}
+
+/// GE-18.
+pub fn evaluate(c: Conditions, last_modified: i64) -> Verdict {
+    if c.if_match is .Some(matched) {
+        if !matched { return .PreconditionFailed }
+    } else if c.if_unmodified_since is .Some(date) {
+        if last_modified > date { return .PreconditionFailed }
+    }
+    if c.if_none_match is .Some(matched) {
+        if matched { return .NotModified }
+    } else if c.if_modified_since is .Some(date) {
+        if last_modified <= date { return .NotModified }
+    }
+    .Passed
+}

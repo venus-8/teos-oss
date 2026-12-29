@@ -1,0 +1,273 @@
+// The served tree: lookup from an open root descriptor without following links (PA-7),
+// metadata of the opened file, directory entries (PF-18), the entity tag (GE-6).
+namespace teos
+
+@derive(Copy)
+pub enum FileKind {
+    File
+    Directory
+    Link
+    Other
+}
+
+@derive(Copy)
+pub struct Meta {
+    kind: FileKind
+    dev: u64
+    ino: u64
+    size: u64
+    mtime_sec: u64
+    mtime_nsec: u64
+    ctime_sec: u64
+    ctime_nsec: u64
+}
+
+/// The caller owns `fd` except for a metadata-only root (borrowed `root`).
+pub enum Found {
+    Entry { fd: i32, meta: Meta }
+    NotFound
+    Forbidden
+    Failed
+}
+
+pub fn c_path(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..name.len() { out.push(name.byte(i)) }
+    out.push(0)
+    out
+}
+
+priv fn le(buf: Vec<u8>, at: u64, n: u64) -> u64 {
+    loop (i: u64 = n, v: u64 = 0) {
+        if i == 0 { break v }
+        continue(i - 1, v * 256 + buf[at + i - 1].to_u64())
+    }
+}
+
+/// statx of `name` under `dirfd`, a link itself and not its target. An empty name means `dirfd`.
+pub fn meta_of(dirfd: i32, name: str) -> Meta needs { Posix } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let path = c_path(name)
+    // AT_SYMLINK_NOFOLLOW 0x100, AT_EMPTY_PATH 0x1000, STATX_BASIC_STATS 0x7ff.
+    let flags: i32 = if name == "" { 4352 } else { 256 }
+    let _ = Posix.statx(dirfd, path.view_of(), flags, 2047u32, mut buf.items.slice_mut(0, 256))?
+    let format = le(buf, 28, 2) / 4096
+    let kind: FileKind = if format == 8 {
+        .File
+    } else if format == 4 {
+        .Directory
+    } else if format == 10 {
+        .Link
+    } else {
+        .Other
+    }
+    Meta {
+        kind: kind
+        dev: le(buf, 136, 4) * 4294967296 + le(buf, 140, 4)
+        ino: le(buf, 32, 8)
+        size: le(buf, 40, 8)
+        mtime_sec: le(buf, 112, 8)
+        mtime_nsec: le(buf, 120, 4)
+        ctime_sec: le(buf, 96, 8)
+        ctime_nsec: le(buf, 104, 4)
+    }
+}
+
+/// The process may search the directory open as `fd`.
+pub fn searchable(fd: i32) -> bool needs { Posix } {
+    let dot = c_path(".")
+    try {
+        // X_OK 1, AT_EACCESS 0x200.
+        let _ = Posix.faccessat(fd, dot.view_of(), 1, 512)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+priv fn failed(code: i32) -> Found {
+    if code == EACCES || code == EPERM {
+        .Forbidden
+    } else if code == ENOENT || code == ENOTDIR || code == ELOOP || code == ENAMETOOLONG {
+        .NotFound
+    } else {
+        .Failed
+    }
+}
+
+pub fn close_quietly(fd: i32) needs { Posix } {
+    try {
+        let _ = Posix.close(fd)?
+    } catch {
+        std.os.Errno { code: _ } => {},
+    }
+}
+
+/// Check the descriptor itself. An O_PATH open with O_NOFOLLOW may return a link.
+priv fn opened(fd: i32, last: bool, slash: bool) -> Found needs { Posix } {
+    let meta = try {
+        meta_of(fd, "")?
+    } catch {
+        std.os.Errno { code } => {
+            close_quietly(fd)
+            return failed(code)
+        },
+    }
+    if meta.kind is .Link | .Other || (meta.kind is .File && (!last || slash)) {
+        close_quietly(fd)
+        return .NotFound
+    }
+    .Entry { fd: fd, meta: meta }
+}
+
+/// O_PATH needs no read permission on the way. Only the last component
+/// needs a type check before opening for read, to skip special files.
+priv fn step(dirfd: i32, name: str, last: bool, slash: bool) -> Found needs { Posix } {
+    if last && !slash {
+        let seen = try {
+            meta_of(dirfd, name)?
+        } catch {
+            std.os.Errno { code } => { return failed(code) },
+        }
+        if seen.kind is .Link | .Other { return .NotFound }
+    }
+    let path = c_path(name)
+    let flags: i32 = if last { O_RDONLY | O_NONBLOCK } else { O_PATH }
+    if !last || slash { flags = flags | std.os.o_directory() }
+    try {
+        let fd = Posix.openat(dirfd, path.view_of(), flags | O_CLOEXEC | std.os.o_nofollow())?
+        opened(fd, last, slash)
+    } catch {
+        std.os.Errno { code } => {
+            // A socket or device replaced the last entry before openat (ENXIO, ENODEV).
+            if last && (code == 6 || code == 19) { return .NotFound }
+            failed(code)
+        },
+    }
+}
+
+/// A listing needs a private directory offset. If search is denied, PA-7 still
+/// allows the readable root itself, but PF-18 omits every inaccessible child.
+priv fn root_entry(root: i32) -> Found needs { Posix } {
+    let dot = c_path(".")
+    let fd = try {
+        Posix.openat(root, dot.view_of(), O_RDONLY | O_CLOEXEC)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != EACCES && code != EPERM { return .Failed }
+            let empty = c_path("")
+            try {
+                // R_OK, AT_EMPTY_PATH | AT_EACCESS on the already open root.
+                let _ = Posix.faccessat(root, empty.view_of(), 4, 4608)?
+                let meta = meta_of(root, "")?
+                return .Entry { fd: root, meta: meta }
+            } catch {
+                std.os.Errno { code: err } => {
+                    if err == EACCES || err == EPERM { return .Forbidden }
+                    return .Failed
+                },
+            }
+        },
+    }
+    try {
+        let meta = meta_of(fd, "")?
+        .Entry { fd: fd, meta: meta }
+    } catch {
+        std.os.Errno { .. } => {
+            close_quietly(fd)
+            .Failed
+        },
+    }
+}
+
+/// PA-7: each opened directory is the parent for the next component. A rename
+/// does not invalidate the descriptor or start a new walk from the root.
+pub fn lookup(root: i32, segments: Vec<str>, slash: bool) -> Found needs { Posix } {
+    if segments.len() == 0 { return root_entry(root) }
+    loop (at: u64 = 0, dir: i32 = root) {
+        let last = at + 1 == segments.len()
+        let got = step(dir, segments[at], last, slash)
+        if dir != root { close_quietly(dir) }
+        match got {
+            .Entry { fd, meta } => {
+                if last { break .Entry { fd: fd, meta: meta } }
+                continue(at + 1, fd)
+            },
+            .NotFound => { break .NotFound },
+            .Forbidden => { break .Forbidden },
+            .Failed => { break .Failed },
+        }
+    }
+}
+
+/// A child of a listing with the metadata read through the directory.
+pub struct Child {
+    name: str
+    meta: Meta
+}
+
+/// One getdents batch of the directory open as `fd`. Left out: a name that is not UTF-8, an entry without
+/// metadata, a link, anything that is neither file nor directory.
+pub fn children(fd: i32, mut out: Vec<Child>) -> bool needs { Posix, std.os.FdAtSys } fails { std.os.Errno } {
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let n = std.os.getdents64(fd, mut buf.items.slice_mut(0, 65536))?
+    if n <= 0 { return false }
+    loop (at: u64 = 0) {
+        if at >= n.to_u64() { break }
+        let len = le(buf, at + 16, 2)
+        if len == 0 { break }
+        let end = loop (i: u64 = at + 19) {
+            if i >= at + len || buf[i] == 0 { break i }
+            continue(i + 1)
+        }
+        let raw = buf.slice(at + 19, end)
+        let name: str = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => "".clone() }
+        if name != "" && name != "." && name != ".." {
+            try {
+                let meta = meta_of(fd, name)?
+                if meta.kind is .File | .Directory { out.push(Child { name: name.clone(), meta: meta }) }
+            } catch {
+                std.os.Errno { code: _ } => {},
+            }
+        }
+        continue(at + len)
+    }
+    true
+}
+
+priv fn hex(mut s: str, v: u64) {
+    let digits = "0123456789abcdef"
+    let started = false
+    for i in 0..16 {
+        let shift: u64 = 15 - i
+        let scale = loop (k: u64 = 0, p: u64 = 1) {
+            if k == shift { break p }
+            continue(k + 1, p * 16)
+        }
+        let d = v / scale % 16
+        if d != 0 || started || shift == 0 {
+            started = true
+            s.push(digits[d..d + 1])
+        }
+    }
+}
+
+/// Strong tag from device, inode, size, modification and change time in nanoseconds.
+pub fn etag(meta: Meta) -> str {
+    let s = "\"".clone()
+    hex(mut s, meta.dev)
+    s.push("-")
+    hex(mut s, meta.ino)
+    s.push("-")
+    hex(mut s, meta.size)
+    s.push("-")
+    hex(mut s, meta.mtime_sec)
+    s.push(".")
+    hex(mut s, meta.mtime_nsec)
+    s.push("-")
+    hex(mut s, meta.ctime_sec)
+    s.push(".")
+    hex(mut s, meta.ctime_nsec)
+    s.push("\"")
+    s
+}

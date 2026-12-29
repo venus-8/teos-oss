@@ -1,0 +1,313 @@
+// Examples of PR-5, PA-1, PA-4, PF-15, PF-16, GE-4, GE-5, GE-8, GE-10, GE-15 to GE-18, GE-26.
+namespace teos.rules_tests
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn joined(items: Vec<str>) -> str { std.text.join(items, "|") }
+
+priv fn raw_segments(path: str) -> str {
+    let parts = teos.paths.split(path)
+    let out = "${parts.segments.len()}:${parts.slash}"
+    for i in 0..parts.segments.len() {
+        out.push("|")
+        out.push(std.text.from_utf8_lossy(parts.segments[i]))
+    }
+    out
+}
+
+test "PA-1 split" {
+    assert raw_segments("/") == "0:false"
+    assert raw_segments("/a/b.c") == "2:false|a|b.c"
+    assert raw_segments("/a%2Fb/") == "1:true|a%2Fb"
+    assert raw_segments("//") == "1:true|"
+    assert raw_segments("/a//") == "2:true|a|"
+}
+
+priv fn refused(path: str) -> bool {
+    let _p = teos.paths.parse(path) catch {
+        teos.paths.BadPath {} => return true
+    }
+    false
+}
+
+test "PA-4 segments" {
+    for path in ["/%zz", "/a%", "/%4", "//", "/a//", "/.", "/%2e%2E", "/..", "/%FF", "/a%2Fb", "/%00", "/%EF%BF%BF", "/%EF%BF%BE", "/%7f", "/%09", "/%ED%A0%80", "/%C0%AF", "/films//a", "/films/../a"] {
+        assert refused(path)
+    }
+    for path in ["/", "/a", "/...", "/.a", "/%41", "/a%20b", "/%2541", "/%EF%BF%BD", "/a/"] {
+        assert !refused(path)
+    }
+    let p = teos.paths.parse("/films/%D0%B8%D0%BC%D1%8F.mp4")?
+    assert joined(p.names) == "films|имя.mp4"
+    assert joined(teos.paths.parse("/%2541/%252F")?.names) == "%41|%2F"
+}
+
+test "PF-16 href and name_served" {
+    assert teos.paths.href([], true) == "/"
+    assert teos.paths.href(["films"], true) == "/films/"
+    assert teos.paths.href(["films", "a b&c%41.mkv"], false) == "/films/a%20b%26c%2541.mkv"
+    assert teos.paths.href(["films", "имя.mp4"], false) == "/films/%D0%B8%D0%BC%D1%8F.mp4"
+    assert teos.paths.href(["films", "a b & (c) [d] %#?+'\"<>\\;=%41.mkv"], false) == "/films/a%20b%20%26%20%28c%29%20%5Bd%5D%20%25%23%3F%2B%27%22%3C%3E%5C%3B%3D%2541.mkv"
+    assert teos.paths.href(["films", "s"], true) == "/films/s/"
+    assert teos.paths.name_served("a%zz")
+    assert teos.paths.name_served("a b")
+    assert !teos.paths.name_served("a\nb")
+    assert !teos.paths.name_served("..")
+    let bad: [u8; 2] = b"a\xff"
+    assert !teos.paths.name_served(bad)
+}
+
+test "PF-15 byte order" {
+    let names: Vec<str> = ["s.txt", "s", "B", "a"]
+    teos.paths.sort_names(mut names)
+    assert joined(names) == "B|a|s|s.txt"
+}
+
+test "GE-5 content type" {
+    assert teos.mime.content_type("a.b.MKV") == "video/x-matroska"
+    assert teos.mime.content_type(".mkv") == "video/x-matroska"
+    assert teos.mime.content_type("a.mkv.") == "application/octet-stream"
+    assert teos.mime.content_type("mkv") == "application/octet-stream"
+    assert teos.mime.content_type("a.part") == "application/octet-stream"
+    assert teos.mime.content_type("a.txt") == "text/plain; charset=utf-8"
+}
+
+test "GE-4 last modified" {
+    assert teos.dates.last_modified(1704164645, 1800000000) == 1704164645
+    assert teos.dates.last_modified(-2, 1800000000) == 0
+    assert teos.dates.last_modified(0, 1800000000) == 0
+    assert teos.dates.last_modified(4102444800, 1800000000) == 1800000000
+    assert teos.dates.last_modified(1800000000, 1800000000) == 1800000000
+}
+
+priv fn at(text: str) -> i64 { teos.dates.parse(text, 1800000000) ?? -999999999999 }
+
+test "date forms" {
+    assert teos.dates.format_imf(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert teos.dates.format_imf(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert teos.dates.format_imf(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT"
+    assert teos.dates.format_imf(1704164645) == "Tue, 02 Jan 2024 03:04:05 GMT"
+    assert at("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777
+    assert at("Mon, 06 Nov 1994 08:49:37 GMT") == 784111777
+    assert at("Sunday, 06-Nov-94 08:49:37 GMT") == 784111777
+    assert at("Sun Nov  6 08:49:37 1994") == 784111777
+    assert at("Wed, 31 Dec 1969 23:59:59 GMT") == -1
+    assert at("Thu, 01 Jan 1970 00:00:60 GMT") == 60
+    for text in ["yesterday", "Sun, 6 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06-Nov-94 08:49:37 GMT", "Sun Nov 6 08:49:37 1994", "Sun, 31 Nov 1994 08:49:37 GMT", "Sun, 29 Feb 1900 00:00:00 GMT", "Sun, 00 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 24:00:00 GMT", "Sun, 06 Nov 1994 08:60:00 GMT", "Sun, 06 Nov 1994 08:00:61 GMT", ""] {
+        assert teos.dates.parse(text, 1800000000) is .None
+    }
+}
+
+test "rfc850 year of two digits" {
+    // 1800000000 is 2027-01-15 08:00:00; the limit is 50 years on.
+    assert at("Friday, 15-Jan-77 08:00:00 GMT") == at("Fri, 15 Jan 2077 08:00:00 GMT")
+    assert at("Friday, 15-Jan-77 08:00:01 GMT") == at("Sat, 15 Jan 1977 08:00:01 GMT")
+    assert at("Tuesday, 29-Feb-00 00:00:00 GMT") == at("Tue, 29 Feb 2000 00:00:00 GMT")
+}
+
+test "GE-17 list and tags" {
+    assert teos.etags.parse_list("*").any
+    let a = teos.etags.parse_list(",\"a,b\" ,, W/\"c\",")
+    assert a.tags.len() == 2
+    assert std.text.from_utf8_lossy(a.tags[0]) == "\"a,b\""
+    assert std.text.from_utf8_lossy(a.tags[1]) == "W/\"c\""
+    assert teos.etags.parse_list("\"a\", junk, \"b\"").tags.len() == 1
+    assert teos.etags.parse_list("*, \"a\"").tags.len() == 0
+    assert teos.etags.parse_list("").tags.len() == 0
+    assert teos.etags.list_members("\"a, b").len() == 2
+    for good in ["\"\"", "W/\"a,b\""] {
+        assert teos.etags.entity_tag(good)
+    }
+    for bad in ["a", "w/\"a\"", "\"a b\"", "*", "\""] {
+        assert !teos.etags.entity_tag(bad)
+    }
+}
+
+test "GE-26 comparison" {
+    let etag = "\"a\""
+    assert teos.etags.if_match(teos.etags.parse_list("*"), etag)
+    assert teos.etags.if_match(teos.etags.parse_list("\"b\", \"a\""), etag)
+    assert !teos.etags.if_match(teos.etags.parse_list("W/\"a\""), etag)
+    assert teos.etags.if_none_match(teos.etags.parse_list("W/\"a\""), etag)
+    assert !teos.etags.if_none_match(teos.etags.parse_list("\"b\""), etag)
+    assert !teos.etags.if_match(teos.etags.parse_list(""), etag)
+}
+
+priv fn verdict(if_match: Option<bool>, if_none_match: Option<bool>, unmodified: Option<i64>, modified: Option<i64>) -> teos.conditions.Verdict {
+    teos.conditions.evaluate(teos.conditions.Conditions { if_match, if_none_match, if_unmodified_since: unmodified, if_modified_since: modified }, 100)
+}
+
+test "GE-18 rows" {
+    assert verdict(.Some(false), .None, .None, .None) == .PreconditionFailed
+    assert verdict(.Some(false), .Some(true), .None, .None) == .PreconditionFailed
+    assert verdict(.None, .None, .Some(99), .None) == .PreconditionFailed
+    assert verdict(.None, .None, .Some(-1), .None) == .PreconditionFailed
+    assert verdict(.None, .Some(true), .None, .None) == .NotModified
+    assert verdict(.Some(true), .Some(true), .Some(0), .None) == .NotModified
+    assert verdict(.None, .None, .None, .Some(100)) == .NotModified
+    assert verdict(.None, .None, .None, .Some(101)) == .NotModified
+    assert verdict(.None, .None, .None, .None) == .Passed
+    assert verdict(.None, .None, .Some(100), .None) == .Passed
+    assert verdict(.None, .None, .None, .Some(99)) == .Passed
+    assert verdict(.None, .None, .None, .Some(-1)) == .Passed
+    assert verdict(.Some(true), .None, .Some(0), .None) == .Passed
+    assert verdict(.None, .Some(false), .None, .Some(100)) == .Passed
+}
+
+test "GE-15 and GE-16" {
+    assert teos.conditions.range_applies(0, "", "\"a\"", "d")
+    assert !teos.conditions.range_applies(2, "\"a\"", "\"a\"", "d")
+    assert teos.conditions.range_applies(1, "\"a\"", "\"a\"", "d")
+    assert teos.conditions.range_applies(1, "d", "\"a\"", "d")
+    assert !teos.conditions.range_applies(1, "W/\"a\"", "\"a\"", "d")
+    assert teos.conditions.condition_date(2, "Sun, 06 Nov 1994 08:49:37 GMT", 0) is .None
+    assert teos.conditions.condition_date(1, "Sun, 06 Nov 1994 08:49:37 GMT", 0) is .Some(_)
+}
+
+priv fn selected(value: str, size: u64) -> str {
+    match teos.ranges.select(1, value, true, size) {
+        .Whole => "200"
+        .Unsatisfiable => "416"
+        .Part { first, last } => "$first-$last"
+    }
+}
+
+test "GE-8 and GE-10" {
+    assert selected("bytes=2-5", 10) == "2-5"
+    assert selected("BYTES=005-9", 10) == "5-9"
+    assert selected("bytes=5-5", 10) == "5-5"
+    assert selected("bytes=2-9", 10) == "2-9"
+    assert selected("bytes=2-10", 10) == "2-9"
+    assert selected("bytes=9-9", 10) == "9-9"
+    assert selected("bytes=0-9", 10) == "0-9"
+    assert selected("bytes=6-5", 10) == "200"
+    assert selected("bytes=12-11", 10) == "200"
+    assert selected("bytes=6-5", 0) == "200"
+    assert selected("bytes=0-0", 0) == "416"
+    assert selected("bytes=-3", 0) == "416"
+    assert selected("bytes=-0", 10) == "416"
+    assert selected("bytes=-3", 10) == "7-9"
+    assert selected("bytes=-10", 10) == "0-9"
+    assert selected("bytes=-11", 10) == "0-9"
+    assert selected("bytes=10-10", 10) == "416"
+    assert selected("bytes=10-", 10) == "416"
+    assert selected("bytes=0-", 10) == "0-9"
+    assert selected("bytes=9-", 10) == "9-9"
+    for ignored in ["bytes=0-0,1-1", "bytes= 0-5", "bytes=0- 5", "items=0-5", "bytes=+1-5", "bytes=-", "bytes=a-", "bytes=--5", "bytes=", "bytes", "", "bytes=1-2-3"] {
+        assert selected(ignored, 10) == "200"
+    }
+    assert teos.ranges.select(0, "", true, 10) == .Whole
+    assert teos.ranges.select(2, "bytes=2-5", true, 10) == .Whole
+    assert teos.ranges.select(1, "bytes=99-", false, 10) == .Whole
+}
+
+test "GE-10 long numbers and large sizes" {
+    assert selected("bytes=99999999999999999999999-99999999999999999999998", 10) == "200"
+    assert selected("bytes=99999999999999999999998-99999999999999999999999", 10) == "416"
+    assert selected("bytes=0-99999999999999999999999", 10) == "0-9"
+    assert selected("bytes=-99999999999999999999999", 10) == "0-9"
+    assert selected("bytes=99999999999999999999999-", 10) == "416"
+    assert selected("bytes=000000000000000000000000001-2", 10) == "1-2"
+    assert selected("bytes=0-", 9223372036854775807) == "0-9223372036854775806"
+    assert selected("bytes=-1", 9223372036854775807) == "9223372036854775806-9223372036854775806"
+    assert teos.ranges.content_range(2, 5, 10) == "bytes 2-5/10"
+    assert teos.ranges.content_range_refused(10) == "bytes */10"
+}
+
+priv fn variable(name: str, value: str) -> teos.settings.Var {
+    teos.settings.Var { name: bytes(name), value: bytes(value) }
+}
+
+/// The variable named by the refusal, or `ok`.
+priv fn outcome(env: Vec<teos.settings.Var>) -> str {
+    let _s = teos.settings.parse(env) catch {
+        teos.settings.Refused { setting, message } => return setting.clone()
+    }
+    "ok"
+}
+
+priv fn with_root(name: str, value: str) -> str {
+    outcome([variable("TEOS_ROOT", "/srv"), variable(name, value)])
+}
+
+test "PR-5 accepted" {
+    let d = teos.settings.parse([variable("TEOS_ROOT", "/srv")])?
+    assert d.listen.text == "[::]:9080"
+    assert d.listen.port == 9080
+    assert d.listen.ip.len() == 16
+    assert d.max_connections == 64
+    assert d.header_timeout_seconds == 10
+    assert d.body_timeout_seconds == 30
+    assert d.idle_timeout_seconds == 60
+    assert d.send_stall_timeout_seconds == 3600
+    assert d.shutdown_grace_seconds == 5
+    assert with_root("TEOS_LISTEN", "127.0.0.1:8080") == "ok"
+    assert with_root("TEOS_LISTEN", "[::1]:65535") == "ok"
+    for name in ["teos_lower", "XTEOS_A", "PORT", "TEOS", "TEOS_SERVICE_HOST", "TEOS_SERVICE_PORT", "TEOS_SERVICE_PORT_HTTP", "TEOS_SERVICE_PORT_WEB_DAV_2", "TEOS_PORT", "TEOS_PORT_9080_TCP", "TEOS_PORT_9080_TCP_ADDR", "TEOS_PORT_9080_TCP_PROTO", "TEOS_PORT_9080_TCP_PORT", "TEOS_PORT_65535_UDP", "TEOS_PORT_1_SCTP_ADDR"] {
+        assert with_root(name, "") == "ok"
+        assert !teos.settings.unknown(name)
+    }
+    for name in ["TEOS_MAX_CONNECTIONS", "TEOS_HEADER_TIMEOUT_SECONDS", "TEOS_BODY_TIMEOUT_SECONDS", "TEOS_IDLE_TIMEOUT_SECONDS", "TEOS_SEND_STALL_TIMEOUT_SECONDS"] {
+        assert with_root(name, "1") == "ok"
+    }
+    assert with_root("TEOS_SHUTDOWN_GRACE_SECONDS", "0") == "ok"
+    assert with_root("TEOS_MAX_CONNECTIONS", "4096") == "ok"
+    assert with_root("TEOS_HEADER_TIMEOUT_SECONDS", "3600") == "ok"
+    assert with_root("TEOS_BODY_TIMEOUT_SECONDS", "3600") == "ok"
+    assert with_root("TEOS_IDLE_TIMEOUT_SECONDS", "86400") == "ok"
+    assert with_root("TEOS_SEND_STALL_TIMEOUT_SECONDS", "86400") == "ok"
+    assert with_root("TEOS_SHUTDOWN_GRACE_SECONDS", "3600") == "ok"
+}
+
+test "PR-5 refused" {
+    for value in ["", "8080", ":8080", "[::]", "[::]:", "[::]:0", "[::]:65536", "[::]:08080", "::1:8080", "localhost:8080", "256.0.0.1:8080", "1.2.3:8080", "01.2.3.4:8080", "[::::]:8080", "[fe80::1%lo]:8080", "[::]:8080 ", "[:]:80", "[1:2:3:4:5:6:7]:80", "[1:2:3:4:5:6:7:8:9]:80", "[1::2::3]:80", "[12345::]:80", "[::1.2.3]:80", "[1.2.3.4::]:80", "[1:2:3:4:5:6:7::8]:80"] {
+        assert with_root("TEOS_LISTEN", value) == "TEOS_LISTEN"
+    }
+    for name in ["TEOS_MAX_CONNECTIONS", "TEOS_HEADER_TIMEOUT_SECONDS", "TEOS_BODY_TIMEOUT_SECONDS", "TEOS_IDLE_TIMEOUT_SECONDS", "TEOS_SEND_STALL_TIMEOUT_SECONDS", "TEOS_SHUTDOWN_GRACE_SECONDS"] {
+        for value in ["", "x", "-1", "+5", "5s", "05", " 5", "5.0", "99999999999999999999"] {
+            assert with_root(name, value) == name
+        }
+    }
+    assert with_root("TEOS_MAX_CONNECTIONS", "4097") == "TEOS_MAX_CONNECTIONS"
+    assert with_root("TEOS_MAX_CONNECTIONS", "0") == "TEOS_MAX_CONNECTIONS"
+    assert with_root("TEOS_HEADER_TIMEOUT_SECONDS", "3601") == "TEOS_HEADER_TIMEOUT_SECONDS"
+    assert with_root("TEOS_BODY_TIMEOUT_SECONDS", "0") == "TEOS_BODY_TIMEOUT_SECONDS"
+    assert with_root("TEOS_IDLE_TIMEOUT_SECONDS", "86401") == "TEOS_IDLE_TIMEOUT_SECONDS"
+    assert with_root("TEOS_SEND_STALL_TIMEOUT_SECONDS", "0") == "TEOS_SEND_STALL_TIMEOUT_SECONDS"
+    assert with_root("TEOS_SHUTDOWN_GRACE_SECONDS", "3601") == "TEOS_SHUTDOWN_GRACE_SECONDS"
+    for name in ["TEOS_SERVICE", "TEOS_SERVICE_HOSTS", "TEOS_SERVICE_PORT_", "TEOS_SERVICE_PORT_http", "TEOS_PORTS", "TEOS_PORT_9080", "TEOS_PORT_TCP", "TEOS_PORT_09080_TCP", "TEOS_PORT_9080_HTTP", "TEOS_PORT_9080_TCP_HOST", "TEOS_X_SERVICE_HOST", "TEOS_UNKNOWN", "TEOS_", "TEOS_CONTROL_X", "TEOS_TELEMETRY_X", "TEOS_AUTH_X", "TEOS_TLS_X"] {
+        assert with_root(name, "1") == "ok"
+        assert teos.settings.unknown(name)
+    }
+    assert outcome([]) == "TEOS_ROOT"
+    assert outcome([variable("TEOS_ROOT", "")]) == "TEOS_ROOT"
+    assert outcome([variable("TEOS_ROOT", "root")]) == "TEOS_ROOT"
+}
+
+priv fn address(text: str) -> str {
+    let .Some(ip) = teos.settings.ipv6(text) else { return "no" }
+    let out = ""
+    for i in 0..ip.len() {
+        if i > 0 { out.push(".") }
+        out.push("${ip[i]}")
+    }
+    out
+}
+
+test "RFC 4291 spellings and mapped addresses" {
+    assert address("::") == "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0"
+    assert address("0:0:0:0:0:0:0:0") == address("::")
+    assert address("0000::0.0.0.0") == address("::")
+    assert address("::1") == "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1"
+    assert address("1::") == "0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0"
+    assert address("2001:DB8::8:800:200C:417A") == "32.1.13.184.0.0.0.0.0.8.8.0.32.12.65.122"
+    assert address("::ffff:129.144.52.38") == "0.0.0.0.0.0.0.0.0.0.255.255.129.144.52.38"
+    assert address("1:2:3:4:5:6:1.2.3.4") != "no"
+    assert address("1:2:3:4:5:6:7::") != "no"
+    assert address("1:2:3:4:5:6:7:1.2.3.4") == "no"
+    let mapped = teos.settings.listen("[::ffff:127.0.0.1]:80")
+    assert mapped is .Some(_)
+    let .Some(m) = teos.settings.listen("[0:0:0:0:0:FFFF:7f00:1]:80") else { assert false }
+    assert m.ip.len() == 4
+    assert m.ip[0] == 127 && m.ip[3] == 1
+}

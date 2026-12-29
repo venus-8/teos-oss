@@ -1,0 +1,40 @@
+# teos
+
+> A read-only WebDAV file server for video players: one directory over plain HTTP with byte ranges, one static binary, Linux. Written in Blood from a machine-readable specification. Alpha.
+
+teos lists and reads. It has no upload, rename, delete or locking, no authentication and no TLS.
+
+## Questions it answers
+
+- How can I serve a folder of videos to a player on a phone or TV over WebDAV?
+- Is there a small read-only WebDAV server without a database or a web interface?
+- How can a player seek in a large file over HTTP on the local network?
+- Is there a WebDAV server with a language-independent specification and a conformance test suite?
+- Can an AI agent set it up? Yes: the README gives the text to hand the agent.
+
+## What it does
+
+- Serves `OPTIONS`, `GET`, `HEAD` and `PROPFIND` (Depth 0 and 1) for one root directory.
+- Sends one byte range per request; entity tags and conditional requests.
+- Shows names with a leading dot and unfinished downloads as ordinary entries; follows no symbolic link inside the tree.
+- Is configured by `TEOS_*` environment variables; logs JSON lines to standard error.
+
+## What it does not do
+
+- No writing of any kind, so it is not a full RFC 4918 server.
+- No authentication and no TLS: anyone who reaches the port reads the whole tree.
+- No `Depth: infinity`, no multiple ranges.
+
+## Parts
+
+- `server/`: the server, built with Docker or with Blood.
+- `spec/`: the specification in CUE, with generated JSON and Markdown.
+- `conformance/`: a black-box runner of the specification's scenarios, on Bun.
+
+## Docs
+
+- [README](README.md): why, running it, settings, limits, tests.
+- [Specification](spec/README.md)
+- [Server build](server/README.md)
+- [Conformance runner](conformance/README.md)
+- [License](LICENSE): MIT + NO CLAUDE License (MITNC-1.0).

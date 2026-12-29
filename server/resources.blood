@@ -1,0 +1,365 @@
+// What a request that passed the checks of the head gets: checks 8 and 10 to 14 of HT-1, the file
+// responses (GE) and the listings (PF).
+namespace teos
+
+/// Chunk of a listing rendered ahead of the socket.
+pub const LISTING_CHUNK: u64 = 65536
+
+pub struct Listing {
+    plan: teos.listing.ListingPlan
+    entries: Vec<teos.listing.ListingEntry>
+    next: u64
+    ended: bool
+}
+
+/// PF-18 scan retained across poll turns. The connection owns the directory descriptor.
+pub struct ListingScan {
+    names: Vec<str>
+    kids: Vec<Child>
+    sorted: bool
+    next: u64
+    now: i64
+    listing: Listing
+    small: teos.listing.ListingPlan
+    extra: u64
+    length: u64
+}
+
+/// What the pipeline answers. `body` is in memory; `fd` >= 0 is a file, `offset` and `length` its part.
+pub struct Reply {
+    status: u64
+    headers: str
+    body: Vec<u8>
+    length: u64
+    fd: i32
+    offset: u64
+    close: bool
+    listing: Option<Listing>
+    scan: Option<ListingScan>
+    range: Option<(u64, u64)>
+    /// Value of Date in seconds; 0: the time of sending.
+    date: i64
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Internal Server Error",
+    }
+}
+
+pub fn status_line(status: u64) -> str { "HTTP/1.1 $status ${reason(status)}\r\n" }
+
+pub fn Reply.empty(status: u64, headers: str, close: bool) -> Reply {
+    let body: Vec<u8> = []
+    Reply { status: status, headers: headers.clone(), body: body, length: 0, fd: -1, offset: 0, close: close, listing: .None, scan: .None, range: .None, date: 0 }
+}
+
+/// An answer of HT-33: from status 400 on a short text body, except the 503 (shape overload).
+pub fn Reply.of(status: u64, headers: str, close: bool) -> Reply {
+    let r = Reply.empty(status, headers, close)
+    if status >= 400 && status != 503 {
+        let text = "${reason(status)}\n"
+        for i in 0..text.len() { r.body.push(text.byte(i)) }
+        r.length = r.body.len()
+        r.headers = "Content-Type: ${teos.values.ERROR_CONTENT_TYPE}\r\n$headers"
+    }
+    r
+}
+
+priv fn xml_reply(status: u64, move body: Vec<u8>) -> Reply {
+    let r = Reply.empty(status, "Content-Type: ${teos.values.LISTING_CONTENT_TYPE}\r\n", false)
+    r.length = body.len()
+    r.body = body
+    r
+}
+
+pub fn depth_refused() -> Reply {
+    xml_reply(403, teos.listing.depth_refused_document())
+}
+
+/// Check 8 (PF-2): whether the children are listed, or the refusal.
+pub fn depth_of(head: teos.wire.Head) -> Option<bool> {
+    if head.count("depth") != 1 { return .None }
+    let value = head.value("depth") ?? []
+    if value.len() == 1 && value[0] == '0' { return .Some(false) }
+    if value.len() == 1 && value[0] == '1' { return .Some(true) }
+    .None
+}
+
+pub fn depth_refusal(head: teos.wire.Head) -> Reply {
+    let count = head.count("depth")
+    if count == 0 { return depth_refused() }
+    if count > 1 { return Reply.of(400, "", false) }
+    let value = head.value("depth") ?? []
+    let word = "infinity"
+    let infinity = value.len() == word.len()
+    if infinity {
+        for i in 0..word.len() {
+            let b = value[i]
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if low != word.byte(i) { infinity = false }
+        }
+    }
+    if infinity { depth_refused() } else { Reply.of(400, "", false) }
+}
+
+priv fn options_reply(directory: bool) -> Reply {
+    let allow = if directory { teos.values.ALLOW_DIRECTORY } else { teos.values.ALLOW_FILE }
+    Reply.empty(200, "Allow: $allow\r\nDAV: ${teos.values.DAV_HEADER}\r\n", false)
+}
+
+/// A file time as signed seconds: statx gives two's complement.
+priv fn seconds(raw: u64) -> i64 {
+    let top: u64 = 9223372036854775807
+    if raw <= top { raw.to_i64() } else { 0 }
+}
+
+pub fn wall_seconds() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    (ns.to_u64() / 1000000000).to_i64()
+}
+
+/// Checks 7 (already done), 8 (already done), 10 to 14. `query` is the parsed PROPFIND body.
+pub fn answer(head: teos.wire.Head, path: teos.paths.Path, lists_children: bool, body: Vec<u8>, root: i32) -> Reply needs { Posix, std.sys.Clock } {
+    if head.method == "OPTIONS" && head.target == "*" { return options_reply(false) }
+    let query: Option<teos.propfind.Propfind> = .None
+    if head.method == "PROPFIND" {
+        // 10 body_content
+        let parsed: Option<teos.propfind.Propfind> = try {
+            .Some(teos.propfind.read_propfind(body.view_of(), teos.values.XML_DEPTH)?)
+        } catch {
+            teos.propfind.PropfindRefused { .. } => .None,
+        }
+        if parsed.is_none() { return Reply.of(400, "", false) }
+        query = parsed
+    }
+    // 11 resource
+    match lookup(root, path.names, path.slash) {
+        .NotFound => Reply.of(404, "", false),
+        .Forbidden => Reply.of(403, "", false),
+        .Failed => Reply.of(500, "", true),
+        .Entry { fd, meta } => {
+            let directory = meta.kind is .Directory
+            if head.method == "OPTIONS" {
+                if fd != root { close_quietly(fd) }
+                options_reply(directory)
+            } else if head.method == "PROPFIND" {
+                let reply = if query is .Some(q) { listing_reply(q, path, fd, meta, directory && lists_children && fd != root) } else { Reply.of(500, "", true) }
+                if fd != root && reply.scan.is_none() { close_quietly(fd) }
+                reply
+            } else if directory {
+                // 12 is_file
+                if fd != root { close_quietly(fd) }
+                Reply.of(405, "Allow: ${teos.values.ALLOW_DIRECTORY}\r\n", false)
+            } else {
+                file_reply(head, path, fd, meta)
+            }
+        },
+    }
+}
+
+priv fn header(head: teos.wire.Head, name: str) -> Vec<u8> {
+    head.value(name) ?? []
+}
+
+/// GE: conditions, then the range, of the one file open as `fd`. Takes over `fd`.
+priv fn file_reply(head: teos.wire.Head, path: teos.paths.Path, fd: i32, meta: Meta) -> Reply needs { Posix, std.sys.Clock } {
+    let now = wall_seconds()
+    let tag = etag(meta)
+    let tag_bytes = std.bytes.of_str(tag)
+    let modified = teos.dates.last_modified(seconds(meta.mtime_sec), now)
+    let modified_text = teos.dates.format_imf(modified)
+    let validators = "ETag: $tag\r\nLast-Modified: $modified_text\r\n"
+
+    let if_match: Option<bool> = if head.count("if-match") > 0 {
+        .Some(teos.etags.if_match(teos.etags.parse_list(head.joined("if-match").view_of()), tag_bytes.view_of()))
+    } else {
+        .None
+    }
+    let if_none_match: Option<bool> = if head.count("if-none-match") > 0 {
+        .Some(teos.etags.if_none_match(teos.etags.parse_list(head.joined("if-none-match").view_of()), tag_bytes.view_of()))
+    } else {
+        .None
+    }
+    let unmodified = header(head, "if-unmodified-since")
+    let since = header(head, "if-modified-since")
+    let conditions = teos.conditions.Conditions {
+        if_match: if_match
+        if_none_match: if_none_match
+        if_unmodified_since: teos.conditions.condition_date(head.count("if-unmodified-since"), unmodified.view_of(), now)
+        if_modified_since: teos.conditions.condition_date(head.count("if-modified-since"), since.view_of(), now)
+    }
+    // 13 conditions
+    let verdict = teos.conditions.evaluate(conditions, modified)
+    if verdict is .PreconditionFailed {
+        close_quietly(fd)
+        return Reply.of(412, "", false)
+    }
+    if verdict is .NotModified {
+        close_quietly(fd)
+        let r = Reply.empty(304, validators, false)
+        r.date = now
+        return r
+    }
+
+    let name: str = if path.names.len() > 0 { path.names[path.names.len() - 1].clone() } else { "".clone() }
+    let name_bytes = std.bytes.of_str(name)
+    let typed = "Content-Type: ${teos.mime.content_type(name_bytes.view_of())}\r\nAccept-Ranges: ${teos.values.ACCEPT_RANGES}\r\n$validators"
+    // 14 range, GET only (GE-3).
+    let selection: teos.ranges.Selection = if head.method == "GET" {
+        let if_range = header(head, "if-range")
+        let modified_bytes = std.bytes.of_str(modified_text)
+        let applies = teos.conditions.range_applies(head.count("if-range"), if_range.view_of(), tag_bytes.view_of(), modified_bytes.view_of())
+        let range = header(head, "range")
+        teos.ranges.select(head.count("range"), range.view_of(), applies, meta.size)
+    } else {
+        .Whole
+    }
+    let reply = match selection {
+        .Whole => {
+            let r = Reply.empty(200, typed, false)
+            r.length = meta.size
+            r.fd = fd
+            r
+        },
+        .Part { first, last } => {
+            let r = Reply.empty(206, "Content-Range: ${teos.ranges.content_range(first, last, meta.size)}\r\n$typed", false)
+            r.length = if last >= first { last - first + 1 } else { 0 }
+            r.offset = first
+            r.fd = fd
+            r.range = .Some((first, last))
+            r
+        },
+        .Unsatisfiable => {
+            close_quietly(fd)
+            Reply.of(416, "Content-Range: ${teos.ranges.content_range_refused(meta.size)}\r\n", false)
+        },
+    }
+    reply.date = now
+    reply
+}
+
+priv fn entry_of(names: Vec<str>, meta: Meta, now: i64) -> teos.listing.ListingEntry {
+    let directory = meta.kind is .Directory
+    let kind: teos.listing.ResourceKind = if directory { .Directory } else { .File }
+    let name: str = if names.len() > 0 { names[names.len() - 1].clone() } else { "".clone() }
+    let content_type = if directory {
+        "".clone()
+    } else {
+        let bytes = std.bytes.of_str(name)
+        teos.mime.content_type(bytes.view_of()).clone()
+    }
+    teos.listing.ListingEntry {
+        href: teos.paths.href(names, directory)
+        kind: kind
+        is_root: names.len() == 0
+        name: name
+        size: meta.size
+        last_modified: teos.dates.format_imf(teos.dates.last_modified(seconds(meta.mtime_sec), now))
+        content_type: content_type
+        etag: if directory { "".clone() } else { etag(meta) }
+    }
+}
+
+/// Measure the requested resource first. Children are collected and measured in batches.
+priv fn listing_reply(q: teos.propfind.Propfind, path: teos.paths.Path, fd: i32, meta: Meta, lists_children: bool) -> Reply needs { Posix, std.sys.Clock } {
+    let now = wall_seconds()
+    let plan = teos.listing.listing_plan(q)
+    let names = path.names.clone()
+    let first = entry_of(names, meta, now)
+    // One byte stands for the unknown names while measuring.
+    let small = plan.clone()
+    let extra: u64 = 0
+    if !small.unknown.is_empty() {
+        if !(small.asks is .Propname) { extra = small.unknown.len() - 1 }
+        small.unknown = "x".clone()
+    }
+    let scratch = std.bytes.Bytes.new()
+    teos.listing.listing_begin(plan, mut scratch)
+    teos.listing.listing_end(mut scratch)
+    let length = scratch.len()
+    scratch.clear()
+    teos.listing.listing_entry(small, first, mut scratch)
+    length += scratch.len() + extra
+    let listing = Listing { plan: plan, entries: [first], next: 0, ended: false }
+    let r = listing_headers(now, length)
+    if lists_children {
+        r.fd = fd
+        r.scan = .Some(ListingScan { names: names, kids: [], sorted: false, next: 0, now: now,
+            listing: listing, small: small, extra: extra, length: length })
+    } else {
+        r.listing = .Some(move listing)
+    }
+    r
+}
+
+pub fn listing_headers(now: i64, length: u64) -> Reply {
+    let r = Reply.empty(207, "Content-Type: ${teos.values.LISTING_CONTENT_TYPE}\r\n", false)
+    r.length = length
+    r.date = now
+    r
+}
+
+/// Yield after one directory read or one batch of measurements so other sockets run.
+pub fn ListingScan.advance(mut scan: ListingScan, fd: i32) -> bool needs { Posix, std.os.FdAtSys } fails { std.os.Errno } {
+    if !scan.sorted {
+        if children(fd, mut scan.kids)? { return false }
+        scan.kids.sort_by { a, b => a.name.cmp(b.name) }
+        scan.sorted = true
+    }
+    scan.measure()
+}
+
+pub fn ListingScan.measure(mut scan: ListingScan) -> bool {
+    let scratch = std.bytes.Bytes.new()
+    let start = scan.next
+    while scan.next < scan.kids.len() && scan.next - start < 1024 {
+        let i = scan.next
+        scan.next += 1
+        if i > 0 && scan.kids[i].name == scan.kids[i - 1].name { continue }
+        let bytes = std.bytes.of_str(scan.kids[i].name)
+        if !teos.paths.name_served(bytes.view_of()) { continue }
+        scan.names.push(scan.kids[i].name.clone())
+        let e = entry_of(scan.names, scan.kids[i].meta, scan.now)
+        let _ = scan.names.pop() catch { std.NotFound {} => "".clone() }
+        scratch.clear()
+        teos.listing.listing_entry(scan.small, e, mut scratch)
+        scan.length += scratch.len() + scan.extra
+        scan.listing.entries.push(move e)
+    }
+    scan.next == scan.kids.len()
+}
+
+/// Appends the next part of the document to `out`; nothing when it has ended.
+pub fn Listing.render(mut l: Listing, mut out: Vec<u8>) {
+    if l.ended { return }
+    let bytes = std.bytes.Bytes.new()
+    if l.next == 0 { teos.listing.listing_begin(l.plan, mut bytes) }
+    // Escaped namespaces alone can exceed the chunk. Always consume the first entry.
+    while l.next < l.entries.len() && (l.next == 0 || bytes.len() < LISTING_CHUNK) {
+        teos.listing.listing_entry(l.plan, l.entries[l.next], mut bytes)
+        l.next += 1
+    }
+    if l.next >= l.entries.len() {
+        teos.listing.listing_end(mut bytes)
+        l.ended = true
+    }
+    let view = bytes.view_of()
+    for i in 0..view.len() { out.push(view[i]) }
+}

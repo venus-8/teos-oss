@@ -1,0 +1,368 @@
+namespace teos.wire
+
+// Harness for wire_cases_tests.blood, the grammar texts of head.blood and body.blood, and table borders.
+
+priv fn wt_limits() -> HeadLimits {
+    HeadLimits { head_bytes: 32768, target_bytes: 32000 }
+}
+
+priv fn wt_body_limits() -> BodyLimits {
+    BodyLimits { body_bytes: 65536, framing_bytes: 32768 }
+}
+
+priv fn wt_nibble(c: u8) -> u8 {
+    if c >= 'a' {
+        c - 'a' + 10
+    } else if c >= 'A' {
+        c - 'A' + 10
+    } else {
+        c - '0'
+    }
+}
+
+priv fn wt_add(mut b: Vec<u8>, hex: str, times: u64) {
+    for t in 0..times {
+        let i: u64 = 0
+        while i < hex.len() {
+            b.push(wt_nibble(hex.byte(i)) * 16 + wt_nibble(hex.byte(i + 1)))
+            i += 2
+        }
+    }
+}
+
+priv fn wt_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Statuses of the requests of one connection (0: neither head nor body refused), with the bytes
+/// arriving `first` and then `step` at a time; step 0 means all the rest at once.
+priv fn wt_run(input: [u8], first: u64, step: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    let have: u64 = first
+    if have > input.len() {
+        have = input.len()
+    }
+    while start < input.len() {
+        let r: HeadReader = HeadReader.new()
+        let result: HeadStep = .More
+        loop {
+            if have > start {
+                result = r.feed(input[start..have], wt_limits())
+            }
+            if !(result is .More) || have >= input.len() {
+                break
+            }
+            if step == 0 || input.len() - have < step {
+                have = input.len()
+            } else {
+                have += step
+            }
+            continue()
+        }
+        match move result {
+            .More => {
+                // never ends: the time of CN-7 gives 408
+                out.push(408)
+                return out
+            }
+            .Refused(f) => {
+                out.push(f.status)
+                if f.close || !(f.head is .Some(_)) {
+                    return out
+                }
+                let used: Option<u64> = wt_skip(input, start, f.head)
+                let .Some(next) = used else { return out }
+                start = next
+            }
+            .Complete(h) => {
+                let needed: bool = h.method == "PROPFIND"
+                let body: BodyReader = BodyReader.new(h.body_from, h.length, needed, wt_body_limits())
+                let at: u64 = start + h.consumed
+                if have < at {
+                    have = at
+                }
+                let fed: u64 = at
+                loop {
+                    fed += body.feed(input[fed..have])
+                    if body.state != .More || have >= input.len() {
+                        break
+                    }
+                    if step == 0 || input.len() - have < step {
+                        have = input.len()
+                    } else {
+                        have += step
+                    }
+                    continue()
+                }
+                if body.state == .Refused {
+                    out.push(body.status)
+                    return out
+                }
+                out.push(0)
+                if body.state != .Done {
+                    return out
+                }
+                start = fed
+            }
+        }
+        if have < start {
+            have = start
+        }
+    }
+    out
+}
+
+/// Start of the next request after a refusal that keeps the connection; None when the body does not end.
+priv fn wt_skip(input: [u8], start: u64, head: Option<Head>) -> Option<u64> {
+    let .Some(h) = head else { return .None }
+    let body: BodyReader = BodyReader.new(h.body_from, h.length, false, wt_body_limits())
+    let at: u64 = start + h.consumed
+    let used: u64 = body.feed(input[at..input.len()])
+    if body.state == .Done {
+        .Some(at + used)
+    } else {
+        .None
+    }
+}
+
+priv fn wt_same(got: Vec<u64>, want: Vec<Vec<u64>>) -> bool {
+    if got.len() < want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        let found: bool = false
+        for w in want[i] {
+            if w == got[i] {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wt_show(v: Vec<u64>) -> str {
+    let s: str = ""
+    for x in v {
+        s.push("$x ")
+    }
+    s
+}
+
+/// Fed whole, byte by byte and, for short inputs, split at every position.
+priv fn check_wire(b: Vec<u8>, want: Vec<Vec<u64>>) needs { std.test.Asserts } {
+    let input: [u8] = b.view_of()
+    let whole: Vec<u64> = wt_run(input, input.len(), 0)
+    std.test.assert_eq("whole: got ${wt_show(whole)}", wt_same(whole, want), true)
+    let bytes: Vec<u64> = wt_run(input, 1, 1)
+    std.test.assert_eq("byte by byte: got ${wt_show(bytes)}", wt_same(bytes, want), true)
+    if input.len() <= 600 {
+        for k in 1..input.len() {
+            let split: Vec<u64> = wt_run(input, k, 0)
+            std.test.assert_eq("split at $k: got ${wt_show(split)}", wt_same(split, want), true)
+        }
+    }
+}
+
+/// Status of one head; 0 when accepted, 408 when it has not ended.
+priv fn wt_head(text: str) -> u64 {
+    let b: Vec<u8> = wt_bytes(text)
+    let r: HeadReader = HeadReader.new()
+    match r.feed(b.view_of(), wt_limits()) {
+        .More => 408,
+        .Complete(_) => 0,
+        .Refused(f) => f.status,
+    }
+}
+
+priv fn wt_line(line: str) -> u64 {
+    wt_head("$line\r\nHost: a\r\n\r\n")
+}
+
+priv fn wt_with(header: str) -> u64 {
+    wt_head("GET / HTTP/1.1\r\nHost: a\r\n$header\r\n\r\n")
+}
+
+priv fn wt_host(value: str) -> u64 {
+    wt_head("GET / HTTP/1.1\r\nHost: $value\r\n\r\n")
+}
+
+test "grammar request_line" {
+    assert wt_line("GET / HTTP/1.1") == 0
+    assert wt_line("x!y /[a] HTTP/9.9") == 505
+    for bad in ["GET  / HTTP/1.1", "GET / HTTP/1.1  ", "  GET / HTTP/1.1", "GET / http/1.1", "GET / HTTP/1.10", "G(T / HTTP/1.1", "GET /Ð HTTP/1.1", "GET /", "GET /\r HTTP/1.1"] {
+        assert wt_line(bad) == 400
+    }
+}
+
+test "grammar header_line" {
+    for good in ["X:", "X: \t a\tb \t", "X:Ðÿ"] {
+        assert wt_with(good) == 0
+    }
+    for bad in ["Host : a", "  Host: a", ": a", "NoColon", "X: a\x00b", "X: a\x7fb", "X: a\rb"] {
+        assert wt_with(bad) == 400
+    }
+}
+
+test "grammar host" {
+    for good in ["", "a.test", "a.test:", "a%20b", "[::1]:80", "[v1.x]", "192.0.2.1:1", "[::]", "[1:2:3:4:5:6:7:8]", "[1::8]", "[::ffff:192.0.2.1]", "[1:2:3:4:5:6:192.0.2.1]", "[1:2:3:4:5:6:7::]"] {
+        assert wt_host(good) == 0
+    }
+    for bad in ["a b", "a/b", "a%2", "[::1", "::1", "[::::]", "[::1]x", "a:b", "a:1:2", "u@a", "a[b]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]", "[1::2::3]", "[12345::]", "[1:]", "[:1]", "[::256.0.0.1]", "[1.2.3.4]", "[v.x]", "[v1.]"] {
+        assert wt_host(bad) == 400
+    }
+}
+
+test "grammar digits and chunked" {
+    assert wt_with("Content-Length: 007") == 0
+    assert wt_with("Content-Length: 99999999999999999999999999") == 0
+    for bad in ["", "+1", "1,1", "0x1"] {
+        assert wt_with("Content-Length: $bad") == 400
+    }
+    assert wt_with("Transfer-Encoding: CHUNKED") == 0
+    for bad in ["gzip, chunked", "identity", ""] {
+        assert wt_with("Transfer-Encoding: $bad") == 400
+    }
+}
+
+priv fn wt_target(method: str, target: str) -> str {
+    let b: Vec<u8> = wt_bytes("$method $target HTTP/1.1\r\nHost: a\r\n\r\n")
+    let r: HeadReader = HeadReader.new()
+    match r.feed(b.view_of(), wt_limits()) {
+        .More => "more",
+        .Refused(f) => "${f.status}",
+        .Complete(h) => h.path ?? "*",
+    }
+}
+
+test "HT-21 forms of the target" {
+    assert wt_target("OPTIONS", "*") == "*"
+    assert wt_target("GET", "*") == "400"
+    assert wt_target("OPTIONS", "/*") == "/*"
+    assert wt_target("GET", "/") == "/"
+    assert wt_target("GET", "/a?b?c") == "/a"
+    assert wt_target("GET", "/a?%zz") == "/a"
+    assert wt_target("GET", "http://a.test") == "/"
+    assert wt_target("GET", "HTTP://a.test:1/x?y") == "/x"
+    assert wt_target("GET", "http://[::1]:/x") == "/x"
+    assert wt_target("GET", "http://a.test?q") == "/"
+    for bad in ["a", "https://a.test/", "http:///x", "http://:80/x", "http://u@a.test/", "http://a.test:x/", "http://[::1/", "http://a%2/", "ftp://a.test/", "http:/x", "http://", "/a#b", "/a?b#c"] {
+        assert wt_target("GET", bad) == "400"
+    }
+}
+
+test "HT-7 and HT-36 borders, and the log fields" {
+    let b: Vec<u8> = wt_bytes("GET /abc")
+    let r: HeadReader = HeadReader.new()
+    let limits: HeadLimits = HeadLimits { head_bytes: 100, target_bytes: 3 }
+    match r.feed(b.view_of(), limits) {
+        .Refused(f) => {
+            assert f.status == 414
+            assert f.close && !f.request_line && f.method == ""
+        }
+        _ => {
+            assert false
+        }
+    }
+    // a CR that may begin the line end is no byte of the target
+    let c: Vec<u8> = wt_bytes("GET /ab\r")
+    let s: HeadReader = HeadReader.new()
+    assert s.feed(c.view_of(), limits) is .More
+}
+
+test "refusal keeps what the log and the response need" {
+    let b: Vec<u8> = wt_bytes("\r\nPUT /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nNEXT")
+    let r: HeadReader = HeadReader.new()
+    match r.feed(b.view_of(), wt_limits()) {
+        .Refused(f) => {
+            assert f.status == 405 && !f.close && f.method_refused && f.request_line
+            assert f.method == "PUT" && f.target == "/x"
+            let .Some(h) = f.head else {
+                assert false
+                return
+            }
+            assert h.consumed == b.len() - 4
+            assert h.asks_close()
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "HT-1 order of checks 3 to 7" {
+    assert wt_head("PUT x HTTP/2.0\r\n\r\n") == 505
+    assert wt_head("PUT x HTTP/1.1\r\nContent-Length: x\r\n\r\n") == 400
+    assert wt_head("PUT x HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n") == 400
+    assert wt_head("PUT x HTTP/1.1\r\nHost: a\r\n\r\n") == 405
+    assert wt_head("get / HTTP/1.1\r\nHost: a\r\n\r\n") == 405
+    assert wt_head("PUT / HTTP/1.0\r\n\r\n") == 405
+    assert wt_head("PUT / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+}
+
+priv fn wt_head_of(headers: str) -> Head {
+    let b: Vec<u8> = wt_bytes("PROPFIND / HTTP/1.1\r\nHost: a\r\n$headers\r\n")
+    let r: HeadReader = HeadReader.new()
+    match move r.feed(b.view_of(), wt_limits()) {
+        .Complete(h) => h,
+        _ => Head { consumed: 0, method: "", target: "", version: "", path: .None, body_from: .NoBody, length: 0, headers: [] },
+    }
+}
+
+test "members, CN-1 asked and HT-23" {
+    let h: Head = wt_head_of("Connection: keep-alive , CLOSE\r\nX: \"a,b\", \"c,, d\r\nExpect: x\r\nexpect: 100-Continue\r\n")
+    assert h.asks_close()
+    assert h.members("x").len() == 3
+    assert h.count("expect") == 2
+    assert h.continue_for(true, false) == .Required
+    assert h.continue_for(true, true) == .Optional
+    assert h.continue_for(false, false) == .No
+    let plain: Head = wt_head_of("Connection: \"close\"\r\nExpect: 100\r\n")
+    assert !plain.asks_close()
+    assert plain.continue_for(true, false) == .No
+}
+
+/// State and status of a needed chunked body, and framing_bytes, fed byte by byte.
+priv fn wt_chunks(text: str, needed: bool) -> (BodyState, u64, u64) {
+    let b: Vec<u8> = wt_bytes(text)
+    let r: BodyReader = BodyReader.new(.Chunked, 0, needed, wt_body_limits())
+    for i in 0..b.len() {
+        let _used: u64 = r.feed(b.view_of()[i..(i + 1)])
+        if r.state != .More {
+            break
+        }
+    }
+    (r.state, r.status, r.framing)
+}
+
+test "grammar chunked_body and framing_bytes" {
+    assert wt_chunks("0\r\n\r\n", true) == (.Done, 0, 0)
+    assert wt_chunks("000\r\n\r\n", true) == (.Done, 0, 2)
+    assert wt_chunks("005\r\nabcde\r\n0\r\n\r\n", true) == (.Done, 0, 2)
+    assert wt_chunks("1 ; a = \"q\\\"\" ;b\r\nx\r\n0;c=d\r\nT: v\r\n\r\n", true) == (.Done, 0, 25)
+    assert wt_chunks("A\r\n0123456789\r\n0\r\n\r\n", true) == (.Done, 0, 0)
+    for bad in ["\r\n", "g", "1 \r\n", "1;\r\n", "1;a \r\n", "1;a=\r\n", "1;a=b c", "1;a=\"\r", "1\n", "1\r\nab", "0\r\nA\r\n", "0\r\n: x", "0\r\n\rx"] {
+        assert wt_chunks(bad, true).1 == 400
+        assert wt_chunks(bad, false).0 == .Broken
+    }
+    assert wt_chunks("10000000000000000000000000", true) == (.Refused, 413, 0)
+    assert wt_chunks("10000000000000000000000000\r\n", false).0 == .More
+}
+
+test "the decoded body is collected only when needed, and the next request is left" {
+    let b: Vec<u8> = wt_bytes("3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nNEXT")
+    let needed: BodyReader = BodyReader.new(.Chunked, 0, true, wt_body_limits())
+    assert needed.feed(b.view_of()) == b.len() - 4
+    assert needed.state == .Done && needed.data.len() == 5 && needed.announced() == 5
+    let skipped: BodyReader = BodyReader.new(.Chunked, 0, false, wt_body_limits())
+    assert skipped.feed(b.view_of()) == b.len() - 4
+    assert skipped.data.len() == 0
+    let counted: BodyReader = BodyReader.new(.ContentLength, 3, true, wt_body_limits())
+    assert counted.feed(b.view_of()) == 3 && counted.state == .Done && counted.data.len() == 3
+    assert BodyReader.new(.ContentLength, 65536, true, wt_body_limits()).state == .More
+    assert BodyReader.new(.ContentLength, 65537, true, wt_body_limits()).status == 413
+    assert BodyReader.new(.ContentLength, 65537, false, wt_body_limits()).state == .More
+}

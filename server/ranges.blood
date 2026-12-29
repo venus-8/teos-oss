@@ -1,0 +1,106 @@
+// GE-8 and GE-10: one range of bytes; anything else is ignored.
+namespace teos.ranges
+
+/// Whole: 200. Part: 206 with the bytes first to last. Unsatisfiable: 416.
+@derive(Copy, Eq)
+pub enum Selection {
+    Whole
+    Part { first: u64, last: u64 }
+    Unsatisfiable
+}
+
+/// A run of digits without its leading zeros, as offsets in the value.
+@derive(Copy)
+priv struct Digits {
+    from: u64
+    to: u64
+}
+
+priv fn digits_at(v: [u8], from: u64, to: u64) -> Option<Digits> {
+    if from >= to { return .None }
+    for i in from..to {
+        if v[i] < '0' || v[i] > '9' { return .None }
+    }
+    let s = from
+    while s + 1 < to && v[s] == '0' { s += 1 }
+    .Some(Digits { from: s, to })
+}
+
+/// A number above u64 is its largest value; a size is below that.
+priv fn saturated(v: [u8], d: Digits) -> u64 {
+    let value: u64 = 0
+    for i in d.from..d.to {
+        let digit = (v[i] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return std.u64.MAX }
+        value = value * 10 + digit
+    }
+    value
+}
+
+/// Order of two numbers of any length.
+priv fn above(v: [u8], a: Digits, b: Digits) -> bool {
+    let la = a.to - a.from
+    let lb = b.to - b.from
+    if la != lb { return la > lb }
+    for i in 0..la {
+        let x = v[a.from + i]
+        let y = v[b.from + i]
+        if x != y { return x > y }
+    }
+    false
+}
+
+priv fn bytes_unit(v: [u8]) -> bool {
+    if v.len() < 6 || v[5] != '=' { return false }
+    let unit: [u8; 5] = b"bytes"
+    for i in 0..5 {
+        // ASCII letter case does not count.
+        if (v[i] | 32) != unit[i] { return false }
+    }
+    true
+}
+
+/// GE-10. `count` headers Range; `value` is read when there is one; `applies` by GE-15.
+/// HEAD does not call this (GE-3).
+pub fn select(count: u64, value: [u8], applies: bool, size: u64) -> Selection {
+    if count != 1 || !applies || !bytes_unit(value) { return .Whole }
+    let n = value.len()
+    let dash: u64 = 6
+    while dash < n && value[dash] != '-' { dash += 1 }
+    if dash == n { return .Whole }
+    let a = digits_at(value, 6, dash)
+    let b = digits_at(value, dash + 1, n)
+    if dash == 6 {
+        // Suffix form.
+        let .Some(suffix) = b else { return .Whole }
+        if size == 0 { return .Unsatisfiable }
+        let wanted = saturated(value, suffix)
+        if wanted == 0 { return .Unsatisfiable }
+        let first = if wanted >= size { 0 } else { size - wanted }
+        return .Part { first, last: size - 1 }
+    }
+    let .Some(start) = a else { return .Whole }
+    if dash + 1 < n {
+        let .Some(end) = b else { return .Whole }
+        if above(value, start, end) { return .Whole }
+    }
+    if size == 0 { return .Unsatisfiable }
+    let first = saturated(value, start)
+    if first >= size { return .Unsatisfiable }
+    let last = size - 1
+    if b is .Some(end) {
+        let wanted = saturated(value, end)
+        if wanted < last { last = wanted }
+    }
+    .Part { first, last }
+}
+
+/// Content-Range of a 206.
+pub fn content_range(first: u64, last: u64, size: u64) -> str {
+    "bytes $first-$last/$size"
+}
+
+/// Content-Range of a 416.
+pub fn content_range_refused(size: u64) -> str {
+    "bytes */$size"
+}

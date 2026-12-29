@@ -1,0 +1,581 @@
+// The bodies of SC-31 and SC-32 of the spec, byte for byte.
+namespace teos.propfind
+
+/// The asks and the asked names as `ns|local`, or the refusing row.
+priv fn said(d: [u8]) -> str {
+    try {
+        let q = read_propfind(d, 64)?
+        let out = match q.asks {
+            .Allprop => "allprop",
+            .Prop => "prop",
+            .Propname => "propname",
+        }
+        for i in 0..q.props.len() {
+            let uri = q.uris[q.props[i].ns].clone()
+            let local = q.props[i].local.clone()
+            out.push(" $uri|$local")
+        }
+        out
+    } catch {
+        PropfindRefused { row } => match row {
+            .Doctype => "Doctype",
+            .Encoding => "Encoding",
+            .Malformed => "Malformed",
+            .Deep => "Deep",
+            .Root => "Root",
+            .Include => "Include",
+            .Includes => "Includes",
+            .NoneOrSeveral => "NoneOrSeveral",
+        },
+    }
+}
+
+test "SC-31 no body" {
+    let d = std.bytes.Bytes.new()
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 allprop" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 declaration and default namespace" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    d.push_str("<propfind xmlns=\"DAV:\"><allprop/></propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 byte order mark" {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(0xef)
+    d.push_byte(0xbb)
+    d.push_byte(0xbf)
+    d.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 another prefix, comments, a processing instruction" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<!-- a --><x:propfind xmlns:x=\"DAV:\"><?p q?><x:allprop/><!-- b --></x:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 selectors in places that do not count" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:other><D:propname/><D:prop><D:nope/></D:prop></D:other><D:allprop><D:propname/></D:allprop></D:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 elements and attributes that are not known" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\" a=\"b\"><e xmlns=\"urn:x\"><f/></e><D:allprop z=\"1\"/><D:other/></D:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 another Content-Type" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "allprop"
+}
+
+test "SC-31 named properties" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    d.push_str("\r\n<d:propfind xmlns:d=\"DAV:\">\r\n  <d:prop>\r\n    <d:displayname/>\r\n    <d:getcontentlength/>\r\n    <d:resourcetype/>\r\n  </d:prop>\r\n</d:propfind>")
+    assert said(d.view_of()) == "prop DAV:|displayname DAV:|getcontentlength DAV:|resourcetype"
+}
+
+test "SC-31 named properties of every entry" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<propfind xmlns=\"DAV:\"><prop><getetag/></prop></propfind>")
+    assert said(d.view_of()) == "prop DAV:|getetag"
+}
+
+test "SC-31 only properties that do not exist" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\" xmlns:x=\"urn:x\"><D:prop><x:getetag/><D:creationdate/><D:lockdiscovery/><D:supportedlock/><D:quota-used-bytes/><plain/></D:prop></D:propfind>")
+    assert said(d.view_of()) == "prop urn:x|getetag DAV:|creationdate DAV:|lockdiscovery DAV:|supportedlock DAV:|quota-used-bytes |plain"
+}
+
+test "SC-31 a property named twice, with content" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:prop><D:getetag/><D:getetag>x<D:a/></D:getetag><D:no/><D:no/></D:prop></D:propfind>")
+    assert said(d.view_of()) == "prop DAV:|getetag DAV:|no"
+}
+
+test "SC-31 the root has no displayname" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:prop><D:displayname/></D:prop></D:propfind>")
+    assert said(d.view_of()) == "prop DAV:|displayname"
+}
+
+test "SC-31 prop that names nothing" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:prop/></D:propfind>")
+    assert said(d.view_of()) == "prop"
+}
+
+test "SC-31 allprop with include" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/><D:include><D:displayname/><D:creationdate/></D:include></D:propfind>")
+    assert said(d.view_of()) == "allprop DAV:|displayname DAV:|creationdate"
+}
+
+test "SC-31 propname" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:propname/></D:propfind>")
+    assert said(d.view_of()) == "propname"
+}
+
+test "SC-31 the deepest nesting" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:prop>")
+    for _i in 0..62 {
+        d.push_str("<a>")
+    }
+    for _i in 0..62 {
+        d.push_str("</a>")
+    }
+    d.push_str("</D:prop></D:propfind>")
+    assert said(d.view_of()) == "prop |a"
+}
+
+test "SC-32 not XML" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("hello")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 white space only" {
+    let d = std.bytes.Bytes.new()
+    d.push_str(" \r\n")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 cut short" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:allprop/>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 wrong end tag" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:allprop></D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 two roots" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 undeclared prefix" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 no namespace" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<propfind><allprop/></propfind>")
+    assert said(d.view_of()) == "Root"
+}
+
+test "SC-32 another namespace" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Root"
+}
+
+test "SC-32 another root" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:prop xmlns:D=\"DAV:\"/>")
+    assert said(d.view_of()) == "Root"
+}
+
+test "SC-32 root in another letter case" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:PropFind xmlns:D=\"DAV:\"><D:allprop/></D:PropFind>")
+    assert said(d.view_of()) == "Root"
+}
+
+test "SC-32 nothing asked" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "NoneOrSeveral"
+}
+
+test "SC-32 only unknown elements" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:other/>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "NoneOrSeveral"
+}
+
+test "SC-32 prop and allprop" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop><D:getetag/></D:prop><D:allprop/>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "NoneOrSeveral"
+}
+
+test "SC-32 propname twice" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:propname/><D:propname/>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "NoneOrSeveral"
+}
+
+test "SC-32 include without allprop" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:propname/><D:include><D:getetag/></D:include>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Include"
+}
+
+test "SC-32 include twice" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:allprop/><D:include/><D:include/>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Includes"
+}
+
+test "SC-32 a malformed element that is ignored" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:allprop/><other a=1/>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 include alone" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:include><D:getetag/></D:include>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Include"
+}
+
+test "SC-32 a document type for the root as written" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<!DOCTYPE D:propfind>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Doctype"
+}
+
+test "SC-32 a document type" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<!DOCTYPE propfind>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Doctype"
+}
+
+test "SC-32 entities that grow" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<!DOCTYPE p [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;\">]>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop><D:x>&c;</D:x></D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Doctype"
+}
+
+test "SC-32 an external entity" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<!DOCTYPE p [<!ENTITY a SYSTEM \"file:///etc/passwd\">]>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop><D:x>&a;</D:x></D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Doctype"
+}
+
+test "SC-32 an entity that is not defined" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop><D:x>&a;</D:x></D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Malformed"
+}
+
+test "SC-32 another declared encoding" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>")
+    d.push_str("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")
+    assert said(d.view_of()) == "Encoding"
+}
+
+test "SC-32 UTF-16, little endian" {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(0xff)
+    d.push_byte(0xfe)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x66)
+    d.push_byte(0x00)
+    d.push_byte(0x69)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x64)
+    d.push_byte(0x00)
+    d.push_byte(0x20)
+    d.push_byte(0x00)
+    d.push_byte(0x78)
+    d.push_byte(0x00)
+    d.push_byte(0x6d)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x73)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3d)
+    d.push_byte(0x00)
+    d.push_byte(0x22)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x41)
+    d.push_byte(0x00)
+    d.push_byte(0x56)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x22)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    d.push_byte(0x00)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x61)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x2f)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    d.push_byte(0x00)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x2f)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x66)
+    d.push_byte(0x00)
+    d.push_byte(0x69)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x64)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    d.push_byte(0x00)
+    assert said(d.view_of()) == "Encoding"
+}
+
+test "SC-32 UTF-16, big endian" {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(0xfe)
+    d.push_byte(0xff)
+    d.push_byte(0x00)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x66)
+    d.push_byte(0x00)
+    d.push_byte(0x69)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x64)
+    d.push_byte(0x00)
+    d.push_byte(0x20)
+    d.push_byte(0x00)
+    d.push_byte(0x78)
+    d.push_byte(0x00)
+    d.push_byte(0x6d)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x73)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3d)
+    d.push_byte(0x00)
+    d.push_byte(0x22)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x41)
+    d.push_byte(0x00)
+    d.push_byte(0x56)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x22)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    d.push_byte(0x00)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x61)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x6c)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x2f)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    d.push_byte(0x00)
+    d.push_byte(0x3c)
+    d.push_byte(0x00)
+    d.push_byte(0x2f)
+    d.push_byte(0x00)
+    d.push_byte(0x44)
+    d.push_byte(0x00)
+    d.push_byte(0x3a)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x72)
+    d.push_byte(0x00)
+    d.push_byte(0x6f)
+    d.push_byte(0x00)
+    d.push_byte(0x70)
+    d.push_byte(0x00)
+    d.push_byte(0x66)
+    d.push_byte(0x00)
+    d.push_byte(0x69)
+    d.push_byte(0x00)
+    d.push_byte(0x6e)
+    d.push_byte(0x00)
+    d.push_byte(0x64)
+    d.push_byte(0x00)
+    d.push_byte(0x3e)
+    assert said(d.view_of()) == "Encoding"
+}
+
+test "SC-32 bytes that are not UTF-8" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop><D:x>")
+    d.push_byte(0xff)
+    d.push_str("</D:x></D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Encoding"
+}
+
+test "SC-32 nested one level too deep" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop>")
+    for _i in 0..63 {
+        d.push_str("<a>")
+    }
+    for _i in 0..63 {
+        d.push_str("</a>")
+    }
+    d.push_str("</D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Deep"
+}
+
+test "SC-32 nested as deep as the size allows" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("<D:propfind xmlns:D=\"DAV:\">")
+    d.push_str("<D:prop>")
+    for _i in 0..9000 {
+        d.push_str("<a>")
+    }
+    for _i in 0..9000 {
+        d.push_str("</a>")
+    }
+    d.push_str("</D:prop>")
+    d.push_str("</D:propfind>")
+    assert said(d.view_of()) == "Deep"
+}

@@ -1,0 +1,625 @@
+// The state of one connection: head, body, sending, deadlines, the request line of the log. No
+// thread: every call here returns without waiting for the client; main.blood polls.
+namespace teos
+
+pub const READING: u8 = 0
+pub const BODY: u8 = 1
+pub const SENDING: u8 = 2
+pub const LINGER: u8 = 3
+pub const DEAD: u8 = 4
+pub const SCANNING: u8 = 5
+
+priv const CONTINUE_BYTES: [u8; 25] = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+/// Most bytes of one sendfile call and of one turn of one connection.
+pub const SEND_CHUNK: u64 = 262144
+pub const SEND_TURN: u64 = 1048576
+/// Most unprocessed request bytes kept; above the head limit.
+pub const INPUT_MAX: u64 = 65536
+
+@derive(Copy)
+pub struct Config {
+    root: i32
+    max_connections: u64
+    header_ns: u64
+    body_ns: u64
+    idle_ns: u64
+    stall_ns: u64
+    grace_ns: u64
+}
+
+/// A request whose head passed, waiting for its body.
+pub struct Request {
+    head: teos.wire.Head
+    path: teos.paths.Path
+    lists_children: bool
+}
+
+pub struct Conn {
+    fd: i32
+    address: str
+    port: u64
+    admitted: bool
+    state: u8
+    input: Vec<u8>
+    // End offset and arrival time of each unread batch, including pipelined bytes.
+    arrivals: Vec<(u64, u64)>
+    eof: bool
+    reader: teos.wire.HeadReader
+    request: Option<Request>
+    body: Option<teos.wire.BodyReader>
+    started_ns: u64
+    // Input (or linger) and output can expire independently during a 100.
+    deadline: u64
+    stall_at: u64
+    probe_at: u64
+    interim_at: u64
+    out: Vec<u8>
+    out_at: u64
+    head_len: u64
+    listing: Option<Listing>
+    scan: Option<ListingScan>
+    file: i32
+    file_at: i64
+    file_left: u64
+    body_sent: u64
+    status: u64
+    range: Option<(u64, u64)>
+    stop_at: u64
+    close_after: bool
+    has_line: bool
+    method: str
+    target: str
+}
+
+pub fn Conn.new(fd: i32, address: str, port: u64, admitted: bool, now: u64, cfg: Config) -> Conn {
+    Conn {
+        fd: fd
+        address: address.clone()
+        port: port
+        admitted: admitted
+        state: READING
+        input: []
+        arrivals: []
+        eof: false
+        reader: teos.wire.HeadReader.new()
+        request: .None
+        body: .None
+        started_ns: now
+        deadline: now + cfg.idle_ns
+        stall_at: std.u64.MAX
+        probe_at: std.u64.MAX
+        interim_at: CONTINUE_BYTES.len()
+        out: []
+        out_at: 0
+        head_len: 0
+        listing: .None
+        scan: .None
+        file: -1
+        file_at: 0
+        file_left: 0
+        body_sent: 0
+        status: 0
+        range: .None
+        stop_at: std.u64.MAX
+        close_after: false
+        has_line: false
+        method: ""
+        target: ""
+    }
+}
+
+pub fn Conn.continuing(c: Conn) -> bool { c.interim_at < CONTINUE_BYTES.len() }
+
+/// CN-10 counts one continuous wait, even across a change of message.
+priv fn blocked(mut c: Conn, cfg: Config) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.stall_at == std.u64.MAX { c.stall_at = now + cfg.stall_ns }
+    // POLLOUT can require more room than a 100 or the first byte (CN-15/22, HT-38).
+    if c.continuing() || (c.out_at == 0 && c.head_len > 0) {
+        c.probe_at = now + teos.values.RESPONSE_START_SECONDS * 1000000000 / 4
+    }
+}
+
+priv fn sent_bytes(mut c: Conn) {
+    c.stall_at = std.u64.MAX
+    c.probe_at = std.u64.MAX
+}
+
+priv fn head_limits() -> teos.wire.HeadLimits {
+    teos.wire.HeadLimits { head_bytes: teos.values.REQUEST_HEAD_BYTES, target_bytes: teos.values.TARGET_BYTES }
+}
+
+priv fn body_limits() -> teos.wire.BodyLimits {
+    teos.wire.BodyLimits { body_bytes: teos.values.PROPFIND_BODY_BYTES, framing_bytes: teos.values.REQUEST_HEAD_BYTES }
+}
+
+pub fn consume(mut c: Conn, n: u64) {
+    let len = c.input.len()
+    if n == 0 { return }
+    c.input = c.input.slice(if n < len { n } else { len }, len)
+    let rest: Vec<(u64, u64)> = []
+    for batch in c.arrivals {
+        if batch.0 > n { rest.push((batch.0 - n, batch.1)) }
+    }
+    c.arrivals = rest
+}
+
+/// request.whole of the bytes that wait behind the current request.
+priv fn another_waits(c: Conn) -> bool {
+    if c.input.len() == 0 { return false }
+    let reader = teos.wire.HeadReader.new()
+    let step = reader.feed(c.input.view_of(), head_limits())
+    !(step is .More)
+}
+
+/// Queues `reply`: decides the connection (CN-1) and writes the header section. `body_read` is
+/// body.finished; `old` and `asked` are the version and the close option of the request.
+pub fn begin(mut c: Conn, move reply: Reply, now: u64, cfg: Config, stopping: bool, body_read: bool, old: bool, asked: bool) needs { Posix, std.sys.Clock } {
+    // HT-23: retain only a started interim response, ahead of the final one.
+    if c.interim_at == 0 { c.interim_at = CONTINUE_BYTES.len() }
+    let half_closed = c.eof && !another_waits(c)
+    c.close_after = reply.close || !body_read || old || asked || stopping || half_closed
+    if reply.scan.is_some() {
+        c.file = reply.fd
+        c.scan = std.mem.replace(mut reply.scan, .None)
+        c.state = SCANNING
+        c.deadline = std.u64.MAX
+        return
+    }
+    let date = if reply.date > 0 { reply.date } else { wall_seconds() }
+    let length = if reply.status == 304 { "".clone() } else { "Content-Length: ${reply.length}\r\n" }
+    let connection = if c.close_after { "Connection: close\r\n" } else { "" }
+    let text = "${status_line(reply.status)}Date: ${teos.dates.format_imf(date)}\r\n${reply.headers}$length$connection\r\n"
+    c.out.clear()
+    for i in 0..text.len() { c.out.push(text.byte(i)) }
+    c.head_len = c.out.len()
+    c.out_at = 0
+    c.body_sent = 0
+    c.status = reply.status
+    c.range = reply.range
+    c.file = -1
+    c.file_left = 0
+    c.listing = .None
+    let send_body = c.method != "HEAD" && reply.status != 304
+    if reply.fd >= 0 {
+        if send_body && reply.length > 0 {
+            c.file = reply.fd
+            c.file_at = reply.offset.to_i64()
+            c.file_left = reply.length
+        } else {
+            close_quietly(reply.fd)
+        }
+    }
+    if send_body {
+        for i in 0..reply.body.len() { c.out.push(reply.body[i]) }
+        c.listing = std.mem.replace(mut reply.listing, .None)
+    }
+    c.state = SENDING
+    c.deadline = std.u64.MAX
+}
+
+/// CN-1 fixes the header section at the first successful send.
+pub fn Conn.stop_after_reply(mut c: Conn, until: u64) {
+    c.stop_at = until
+    if c.state != SENDING || c.close_after { return }
+    c.close_after = true
+    if c.out_at != 0 || c.head_len < 2 { return }
+    let field = "Connection: close\r\n"
+    let bytes = c.out.slice(0, c.head_len - 2)
+    for i in 0..field.len() { bytes.push(field.byte(i)) }
+    for i in c.head_len - 2..c.out.len() { bytes.push(c.out[i]) }
+    c.head_len += field.len()
+    c.out = bytes
+}
+
+pub fn Conn.drop_file(mut c: Conn) needs { Posix } {
+    if c.file >= 0 {
+        close_quietly(c.file)
+        c.file = -1
+    }
+}
+
+pub fn Conn.kill(mut c: Conn) needs { Posix } {
+    c.drop_file()
+    close_quietly(c.fd)
+    c.state = DEAD
+}
+
+/// The one request line of a response (LG-5 to LG-7). `cut` is empty for a completed one.
+pub fn Conn.log_request(c: Conn, mut log: Log, cut: str, now: u64) needs { Posix, std.sys.Clock } {
+    let method = if c.has_line { json_text(c.method) } else { "null".clone() }
+    let target = if c.has_line { json_text(c.target) } else { "null".clone() }
+    let outcome = if cut == "" { "completed" } else { "cut" }
+    let why = if cut == "" { "null".clone() } else { json_text(cut) }
+    let range = if c.range is .Some(part) { "{\"first\":${part.0},\"last\":${part.1}}" } else { "null".clone() }
+    let duration = (now - c.started_ns) / 1000000
+    log.line("request", ",\"client_address\":${json_text(c.address)},\"client_port\":${c.port},\"method\":$method,\"target\":$target,\"status\":${c.status},\"body_bytes\":${c.body_sent},\"range\":$range,\"duration_ms\":$duration,\"outcome\":\"$outcome\",\"cut_reason\":$why")
+}
+
+/// Ends a response that could not be completed.
+pub fn Conn.cut(mut c: Conn, mut log: Log, why: str, now: u64) needs { Posix, std.sys.Clock } {
+    if c.out_at > 0 || c.head_len == 0 { c.log_request(mut log, why, std.sys.Clock.now()) }
+    c.kill()
+}
+
+/// Reads what the socket holds, up to the buffer limit. In LINGER the bytes are thrown away.
+pub fn Conn.fill(mut c: Conn, cfg: Config) -> bool needs { Posix, std.sys.Clock } {
+    let chunk: Vec<u8> = Vec.filled(16384, 0u8)
+    loop (turn: u64 = 0) {
+        if turn == 16 || c.eof || c.input.len() >= INPUT_MAX { break true }
+        let n: i64 = try {
+            Posix.recv(c.fd, mut chunk.items.slice_mut(0, 16384), 0)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue(turn) }
+                break code == EAGAIN
+            },
+        }
+        if n <= 0 {
+            c.eof = true
+            break true
+        }
+        if c.state != LINGER {
+            let arrived = std.sys.Clock.now()
+            if c.state == READING && c.input.len() == 0 {
+                c.started_ns = arrived
+                c.deadline = arrived + cfg.header_ns
+            }
+            for i in 0..n.to_u64() { c.input.push(chunk[i]) }
+            c.arrivals.push((c.input.len(), arrived))
+        }
+        continue(turn + 1)
+    }
+}
+
+/// The response is whole: log it, then wait for the next request or close (CN-5).
+priv fn finish(mut c: Conn, mut log: Log, now: u64, cfg: Config, stopping: bool) needs { Posix, std.sys.Clock } {
+    c.log_request(mut log, "", now)
+    c.drop_file()
+    c.has_line = false
+    c.method = "".clone()
+    c.target = "".clone()
+    c.listing = .None
+    c.out.clear()
+    c.out_at = 0
+    if c.close_after || stopping {
+        try {
+            let _ = Posix.shutdown(c.fd, 1)?
+        } catch {
+            std.os.Errno { code: _ } => {},
+        }
+        c.state = LINGER
+        c.input.clear()
+        c.deadline = now + teos.values.DISCARD_SECONDS * 1000000000
+        if c.eof { c.kill() }
+    } else {
+        c.state = READING
+        c.started_ns = if c.arrivals.len() > 0 { c.arrivals[0].1 } else { now }
+        c.deadline = now + (if c.input.len() > 0 { cfg.header_ns } else { cfg.idle_ns })
+    }
+}
+
+/// Linux socket failures, including loss of the route to the peer (LG-7).
+pub fn transfer_error(code: i32) -> str {
+    match code {
+        32 | 100 | 101 | 102 | 103 | 104 | 107 | 108 | 110 | 111 | 112 | 113 => "client_closed",
+        _ => "read_error",
+    }
+}
+
+/// Hands bytes to the system until it takes no more, the turn is used up or the response ends.
+pub fn Conn.push(mut c: Conn, mut log: Log, now: u64, cfg: Config, stopping: bool) needs { Posix, std.sys.Clock } {
+    loop (turn: u64 = 0) {
+        if c.out_at >= c.out.len() && c.listing.is_none() && c.file_left == 0 {
+            finish(mut c, mut log, std.sys.Clock.now(), cfg, stopping)
+            break
+        }
+        if stopping && std.sys.Clock.now() >= c.stop_at {
+            c.cut(mut log, "shutdown", now)
+            break
+        }
+        if turn >= SEND_TURN {
+            blocked(mut c, cfg)
+            break
+        }
+        if c.out_at >= c.out.len() && c.listing.is_some() {
+            c.out.clear()
+            c.out_at = 0
+            c.head_len = 0
+            let more = std.mem.replace(mut c.listing, .None)
+            match move more {
+                .Some(l) => {
+                    l.render(mut c.out)
+                    if !l.ended { c.listing = .Some(move l) }
+                },
+                .None => {},
+            }
+            continue(turn)
+        }
+        if c.out_at < c.out.len() {
+            let flags: i32 = if c.file >= 0 { MSG_NOSIGNAL | MSG_MORE } else { MSG_NOSIGNAL }
+            let n: i64 = try {
+                Posix.send(c.fd, c.out[c.out_at..c.out.len()], flags)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == EINTR { continue(turn) }
+                    if code != EAGAIN {
+                        c.cut(mut log, "client_closed", now)
+                    } else {
+                        blocked(mut c, cfg)
+                    }
+                    break
+                },
+            }
+            if n <= 0 { blocked(mut c, cfg); break }
+            sent_bytes(mut c)
+            let before = c.out_at
+            c.out_at += n.to_u64()
+            if c.out_at > c.head_len {
+                c.body_sent += c.out_at - (if before > c.head_len { before } else { c.head_len })
+            }
+            continue(turn + n.to_u64())
+        }
+        if c.file >= 0 && c.file_left > 0 {
+            let want = if c.file_left < SEND_CHUNK { c.file_left } else { SEND_CHUNK }
+            let at: Vec<i64> = [c.file_at]
+            let n: i64 = try {
+                Posix.sendfile(c.fd, c.file, mut at.items.slice_mut(0, 1), want)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == EINTR { continue(turn) }
+                    if code == EAGAIN {
+                        blocked(mut c, cfg)
+                    } else {
+                        c.cut(mut log, transfer_error(code), now)
+                    }
+                    break
+                },
+            }
+            if n <= 0 {
+                c.cut(mut log, "file_shrunk", now)
+                break
+            }
+            let sent = if n.to_u64() < c.file_left { n.to_u64() } else { c.file_left }
+            c.file_at = at[0]
+            c.file_left -= sent
+            c.body_sent += sent
+            sent_bytes(mut c)
+            continue(turn + sent)
+        }
+        break
+    }
+}
+
+/// HT-23: the interim offset is independent of the final response and its log.
+priv fn send_continue(mut c: Conn, cfg: Config) needs { Posix, std.sys.Clock } {
+    while c.continuing() {
+        if std.sys.Clock.now() >= c.stop_at { c.kill(); return }
+        let n: i64 = try {
+            Posix.send(c.fd, CONTINUE_BYTES[c.interim_at..CONTINUE_BYTES.len()], MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                if code == EAGAIN { blocked(mut c, cfg) } else { c.kill() }
+                return
+            },
+        }
+        if n <= 0 { blocked(mut c, cfg); return }
+        sent_bytes(mut c)
+        c.interim_at += n.to_u64()
+    }
+    if c.state == BODY && c.deadline == std.u64.MAX {
+        c.deadline = std.sys.Clock.now() + cfg.body_ns
+    }
+}
+
+/// Answers a request whose head passed and whose body, if needed, is whole.
+priv fn respond(mut c: Conn, request: Request, data: Vec<u8>, body_read: bool, now: u64, cfg: Config, stopping: bool) needs { Posix, std.sys.Clock } {
+    let reply = answer(request.head, request.path, request.lists_children, data, cfg.root)
+    let old = request.head.version == "HTTP/1.0"
+    let asked = request.head.asks_close()
+    begin(mut c, move reply, now, cfg, stopping, body_read, old, asked)
+}
+
+/// A head arrived whole: checks 7 and 8, then the body (check 9), then the rest.
+priv fn start(mut c: Conn, move head: teos.wire.Head, move early: Option<Reply>, now: u64, cfg: Config, stopping: bool) needs { Posix, std.sys.Clock } {
+    c.method = head.method.clone()
+    c.target = head.target.clone()
+    c.has_line = true
+    consume(mut c, head.consumed)
+    let verdict = early
+    let path = teos.paths.Path { names: [], slash: false }
+    let lists = false
+    if verdict.is_none() && !(head.method == "OPTIONS" && head.target == "*") {
+        let raw: str = if head.path is .Some(p) { p.clone() } else { "".clone() }
+        let bytes = std.bytes.of_str(raw)
+        try {
+            path = teos.paths.parse(bytes.view_of())?
+        } catch {
+            teos.paths.BadPath {} => { verdict = .Some(Reply.of(400, "", false)) },
+        }
+    }
+    if verdict.is_none() && head.method == "PROPFIND" {
+        let depth = depth_of(head)
+        if depth is .Some(children) {
+            lists = children
+        } else {
+            verdict = .Some(depth_refusal(head))
+        }
+    }
+    let needed = verdict.is_none() && head.method == "PROPFIND" && !(head.body_from is .NoBody) && !(head.body_from is .ContentLength && head.length == 0)
+    let body = teos.wire.BodyReader.new(head.body_from, head.length, needed, body_limits())
+    let had = c.input.len()
+    let used = body.feed(c.input.view_of())
+    consume(mut c, used)
+    if needed && body.state is .Refused {
+        let old = head.version == "HTTP/1.0"
+        begin(mut c, Reply.of(body.status, "", true), now, cfg, stopping, false, old, false)
+        return
+    }
+    if needed && body.state is .More {
+        let want = head.continue_for(true, had > 0)
+        c.request = .Some(Request { head: head, path: path, lists_children: lists })
+        c.body = .Some(move body)
+        c.state = BODY
+        c.deadline = std.sys.Clock.now() + cfg.body_ns
+        if want is .Required {
+            c.interim_at = 0
+            c.deadline = std.u64.MAX
+        }
+        return
+    }
+    let finished = body.state is .Done
+    let old = head.version == "HTTP/1.0"
+    let asked = head.asks_close()
+    let data = std.mem.take(mut body.data)
+    let reply = std.mem.replace(mut verdict, .None)
+    if reply is .Some(_) {
+        begin(mut c, reply.unwrap_or(Reply.of(500, "", true)), now, cfg, stopping, finished, old, asked)
+    } else {
+        respond(mut c, Request { head: head, path: path, lists_children: lists }, data, finished, now, cfg, stopping)
+    }
+}
+
+priv fn advance_listing(mut c: Conn, now: u64, cfg: Config, stopping: bool) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    let slot = std.mem.replace(mut c.scan, .None)
+    match move slot {
+        .Some(scan) => {
+            let ready = try {
+                scan.advance(c.file)?
+            } catch {
+                std.os.Errno { .. } => {
+                    c.drop_file()
+                    begin(mut c, Reply.of(500, "", true), now, cfg, stopping, true, false, false)
+                    return
+                },
+            }
+            if !ready {
+                c.scan = .Some(move scan)
+                return
+            }
+            c.drop_file()
+            let reply = listing_headers(scan.now, scan.length)
+            reply.listing = .Some(move scan.listing)
+            let close = c.close_after
+            begin(mut c, move reply, now, cfg, stopping, true, false, close)
+        },
+        .None => { c.kill() },
+    }
+}
+
+/// Moves the connection as far as the bytes at hand allow: head, body, answer, the next one.
+pub fn Conn.advance(mut c: Conn, mut log: Log, now: u64, cfg: Config, stopping: bool) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    loop (round: u64 = 0) {
+        if c.state == READING {
+            if c.input.len() == 0 {
+                if c.eof { c.kill() }
+                break
+            }
+            let step = c.reader.feed(c.input.view_of(), head_limits())
+            if step is .More {
+                // CN-21: the rest of the head can no longer come.
+                if c.eof { c.kill() }
+                break
+            }
+            c.reader = teos.wire.HeadReader.new()
+            match move step {
+                .Complete { head } => { start(mut c, move head, .None, now, cfg, stopping) },
+                .Refused { refusal } => {
+                    let status = refusal.status
+                    let allow = if refusal.method_refused { "Allow: ${teos.values.ALLOW_METHOD_REFUSED}\r\n" } else { "".clone() }
+                    let reply = Reply.of(status, allow, refusal.close)
+                    c.has_line = refusal.request_line
+                    c.method = refusal.method.clone()
+                    c.target = refusal.target.clone()
+                    let head = std.mem.replace(mut refusal.head, .None)
+                    match move head {
+                        .Some(whole) => { start(mut c, move whole, .Some(move reply), now, cfg, stopping) },
+                        .None => {
+                            c.input.clear()
+                            begin(mut c, move reply, now, cfg, stopping, false, false, false)
+                        },
+                    }
+                },
+                .More => {},
+            }
+            continue(round + 1)
+        }
+        if c.state == BODY {
+            let slot = std.mem.replace(mut c.body, .None)
+            match move slot {
+                .Some(body) => {
+                    if c.input.len() > 0 && c.deadline == std.u64.MAX {
+                        let first = if c.arrivals.len() > 0 { c.arrivals[0].1 } else { now }
+                        c.deadline = first + cfg.body_ns
+                    }
+                    let used = body.feed(c.input.view_of())
+                    consume(mut c, used)
+                    if body.state is .More {
+                        if c.eof { c.kill(); break }
+                        c.body = .Some(move body)
+                        // HT-23: input can arrive after poll, even across a full batch.
+                        if c.interim_at == 0 {
+                            if !c.fill(cfg) { c.kill(); break }
+                            if c.eof || c.input.len() > 0 { continue(round) }
+                        }
+                        if c.continuing() && c.deadline > now { send_continue(mut c, cfg) }
+                        break
+                    }
+                    let request = std.mem.replace(mut c.request, .None)
+                    match move request {
+                        .Some(req) => {
+                            if body.state is .Done {
+                                let data = std.mem.take(mut body.data)
+                                respond(mut c, req, data, true, now, cfg, stopping)
+                            } else {
+                                let old = req.head.version == "HTTP/1.0"
+                                begin(mut c, Reply.of(body.status, "", true), now, cfg, stopping, false, old, false)
+                            }
+                        },
+                        .None => { c.kill() },
+                    }
+                },
+                .None => { c.kill() },
+            }
+            continue(round + 1)
+        }
+        if c.continuing() {
+            send_continue(mut c, cfg)
+            if c.state == DEAD || c.continuing() { break }
+        }
+        if c.state == SCANNING { advance_listing(mut c, now, cfg, stopping) }
+        if c.state == SENDING {
+            // A long pipeline yields: the socket is writable, so poll comes back at once.
+            if round >= 8 {
+                // A full socket may never become writable after yielding.
+                blocked(mut c, cfg)
+                break
+            }
+            c.push(mut log, now, cfg, stopping)
+            if c.state == READING && c.input.len() > 0 { continue(round + 1) }
+            if c.state == READING && c.eof { c.kill() }
+        }
+        break
+    }
+}
+
+/// The input or linger deadline has passed (CN-5, CN-7 to CN-9).
+pub fn Conn.expire(mut c: Conn, mut log: Log, now: u64, cfg: Config, stopping: bool) needs { Posix, std.os.FdAtSys, std.sys.Clock } {
+    if c.state == BODY || (c.state == READING && c.input.len() > 0) {
+        if c.state == READING {
+            c.has_line = c.reader.has_request_line()
+            c.method = c.reader.request_method()
+            c.target = c.reader.request_target()
+            c.reader = teos.wire.HeadReader.new()
+        }
+        c.body = .None
+        c.request = .None
+        c.input.clear()
+        begin(mut c, Reply.of(408, "", true), now, cfg, stopping, false, false, false)
+        c.advance(mut log, now, cfg, stopping)
+    } else {
+        c.kill()
+    }
+}

@@ -1,0 +1,105 @@
+// The root (PR-7), the listener (PR-8, PR-10), signals and descriptors.
+namespace teos
+
+priv fn refuse(setting: str, message: str) -> teos.settings.Refused {
+    teos.settings.Refused { setting: setting.clone(), message: message.clone() }
+}
+
+/// The open root descriptor; links on the way are followed.
+pub fn open_root(path: Vec<u8>) -> i32 needs { Posix } fails { teos.settings.Refused } {
+    let bytes = path.clone()
+    bytes.push(0u8)
+    let fd: i32 = try {
+        Posix.openat(AT_FDCWD, bytes.view_of(), O_RDONLY | O_CLOEXEC | std.os.o_directory())?
+    } catch {
+        std.os.Errno { code } => { fail refuse("TEOS_ROOT", "cannot be opened, errno $code") },
+    }
+    let meta: Meta = try {
+        meta_of(fd, "")?
+    } catch {
+        std.os.Errno { code } => { fail refuse("TEOS_ROOT", "cannot be read, errno $code") },
+    }
+    if !(meta.kind is .Directory) { fail refuse("TEOS_ROOT", "not a directory") }
+    if !searchable(fd) { fail refuse("TEOS_ROOT", "not searchable") }
+    fd
+}
+
+priv fn mapped(bytes: [u8; 16]) -> bool {
+    for i in 0..10 {
+        if bytes[i] != 0 { return false }
+    }
+    bytes[10] == 255 && bytes[11] == 255
+}
+
+priv fn set_one(fd: i32, level: i32, name: i32, on: u8) needs { Posix } fails { std.os.Errno } {
+    let value: Vec<u8> = [on, 0u8, 0u8, 0u8]
+    let _ = Posix.setsockopt(fd, level, name, value.view_of())?
+}
+
+pub fn listener(address: teos.settings.Listen) -> i32 needs { Posix } fails { teos.settings.Refused } {
+    try {
+        let v6 = address.ip.len() == 16
+        let family: i32 = if v6 { 10 } else { 2 }
+        // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+        let fd = Posix.socket(family, 1 | O_NONBLOCK | O_CLOEXEC, 0)?
+        // SOL_SOCKET 1, SO_REUSEADDR 2; IPPROTO_IPV6 41, IPV6_V6ONLY 26.
+        set_one(fd, 1, 2, 1u8)?
+        if v6 { set_one(fd, 41, 26, 0u8)? }
+        let sa: Vec<u8> = []
+        sa.push(if v6 { 10u8 } else { 2u8 })
+        sa.push(0u8)
+        sa.push((address.port / 256u16).to_u8())
+        sa.push((address.port % 256u16).to_u8())
+        if v6 {
+            for _i in 0..4 { sa.push(0u8) }
+            for i in 0..16 { sa.push(address.ip[i]) }
+            for _i in 0..4 { sa.push(0u8) }
+        } else {
+            for i in 0..4 { sa.push(address.ip[i]) }
+            for _i in 0..8 { sa.push(0u8) }
+        }
+        let _ = Posix.bind(fd, sa.view_of())?
+        let _ = Posix.listen(fd, 4096)?
+        fd
+    } catch {
+        std.os.Errno { code } => { fail refuse("TEOS_LISTEN", "cannot listen, errno $code") },
+    }
+}
+
+/// The text and port of an accepted peer from its sockaddr.
+pub fn peer_of(sa: Vec<u8>) -> (str, u64) {
+    let port = sa[2].to_u64() * 256 + sa[3].to_u64()
+    if sa[0] == 10 {
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0..16 { ip[i] = sa[8 + i] }
+        if mapped(ip) {
+            return (std.sys.format_ipv4([ip[12], ip[13], ip[14], ip[15]]), port)
+        }
+        return (std.sys.format_ipv6(ip), port)
+    }
+    (std.sys.format_ipv4([sa[4], sa[5], sa[6], sa[7]]), port)
+}
+
+/// A descriptor that becomes readable on SIGTERM and SIGINT, which are blocked.
+pub fn signal_descriptor() -> i32 needs { Posix } fails { std.os.Errno } {
+    // sigset_t: bit n-1 for signal n; SIGINT 2 and SIGTERM 15.
+    let set: Vec<u8> = Vec.filled(128, 0u8)
+    set[0] = 2u8
+    set[1] = 64u8
+    let old: Vec<u8> = Vec.filled(128, 0u8)
+    let _ = Posix.sigprocmask(0, set.view_of(), mut old.items.slice_mut(0, 128))?
+    Posix.signalfd(-1, set.view_of(), O_NONBLOCK | O_CLOEXEC)?
+}
+
+/// The soft limit of open descriptors goes to the hard one: 4096 connections each with a file.
+pub fn raise_descriptor_limit() needs { Posix } {
+    let lim: Vec<u64> = [0u64, 0u64]
+    try {
+        // RLIMIT_NOFILE 7
+        let _ = Posix.getrlimit(7, mut lim.items.slice_mut(0, 2))?
+        let want: Vec<u64> = [lim[1], lim[1]]
+        let _ = Posix.setrlimit(7, want.view_of())?
+    } catch {
+        std.os.Errno { code: _ } => {},
+    }
+}
